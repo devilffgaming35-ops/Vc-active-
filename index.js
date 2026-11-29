@@ -1,6 +1,7 @@
 const { Client } = require('discord.js-selfbot-v13');
 const express = require('express');
 const app = express();
+app.use(express.json());
 
 // Render সার্ভার সচল রাখার জন্য এক্সপ্রেস পোর্ট
 const port = process.env.PORT || 8080;
@@ -28,6 +29,77 @@ const states = TOKENS.map((_, i) => ({
   loginAt: null,
   vcSince: null
 }));
+
+// ভোট দেওয়ার টোকেন (একবার Render env-এ VOTE_TOKEN_1..15 দিলেই হবে)
+const VOTE_TOKENS = [
+  process.env.VOTE_TOKEN_1,
+  process.env.VOTE_TOKEN_2,
+  process.env.VOTE_TOKEN_3,
+  process.env.VOTE_TOKEN_4,
+  process.env.VOTE_TOKEN_5,
+  process.env.VOTE_TOKEN_6,
+  process.env.VOTE_TOKEN_7,
+  process.env.VOTE_TOKEN_8,
+  process.env.VOTE_TOKEN_9,
+  process.env.VOTE_TOKEN_10,
+  process.env.VOTE_TOKEN_11,
+  process.env.VOTE_TOKEN_12,
+  process.env.VOTE_TOKEN_13,
+  process.env.VOTE_TOKEN_14,
+  process.env.VOTE_TOKEN_15
+].filter(Boolean);
+
+// ভোটের কাজের অবস্থা (ড্যাশবোর্ডে দেখানোর জন্য)
+let voteJob = { active: false, link: null, startedAt: null, results: [] };
+
+// Discord মেসেজ লিংক থেকে guild/channel/message আইডি বের করা
+function parseMessageLink(link) {
+  const m = String(link || '').match(/discord\.com\/channels\/(\d+)\/(\d+)\/(\d+)/);
+  if (!m) return null;
+  return { guildId: m[1], channelId: m[2], messageId: m[3] };
+}
+
+// একটা টোকেন দিয়ে ভোট দেওয়া (বাটন থাকলে বাটন, না থাকলে রিঅ্যাকশন)
+async function voteWithToken(token, idx, target, buttonLabel) {
+  const result = { id: idx + 1, tag: null, status: 'failed', detail: '' };
+  let client = null;
+  try {
+    client = new Client({
+      checkUpdate: false,
+      syncStatus: false,
+      patchVoice: false,
+      messageCacheMaxSize: 0,
+      messageCacheLifetime: 0,
+      messageSweepInterval: 0,
+      ws: { properties: { "\$os": "Windows", "browser": "Discord Client", "release_channel": "stable" } }
+    });
+    await client.login(token);
+    result.tag = client.user.tag;
+    const channel = await client.channels.fetch(target.channelId);
+    const msg = await channel.messages.fetch(target.messageId);
+    const row = (msg.components || []).find(r => r.components && r.components.length);
+    const btn = row ? row.components.find(c => c.type === 2 && (!buttonLabel || (c.label && c.label.toLowerCase().includes(buttonLabel.toLowerCase())))) : null;
+    if (btn) {
+      await msg.clickButton(btn.customId);
+      result.status = 'voted';
+      result.detail = 'বাটন: ' + (btn.label || btn.customId);
+    } else if (msg.reactions && msg.reactions.cache.size) {
+      const first = msg.reactions.cache.first();
+      await msg.react(first.emoji);
+      result.status = 'voted';
+      result.detail = 'রিঅ্যাকশন: ' + first.emoji.name;
+    } else {
+      result.status = 'failed';
+      result.detail = 'ভোটের বাটন/রিঅ্যাকশন পাওয়া যায়নি';
+    }
+  } catch (e) {
+    result.status = 'failed';
+    result.detail = e.message || 'অজানা এরর';
+  } finally {
+    try { if (client) client.destroy(); } catch (e) {}
+  }
+  return result;
+}
 
 app.get('/', (req, res) => {
   res.send(`${TOKENS.length}টি অ্যাকাউন্ট ২৪ ঘণ্টা আনমিউট অবস্থায় ভিসি-তে সক্রিয় আছে!`);
@@ -91,6 +163,14 @@ const dashboardHTML = `<!DOCTYPE html>
   .err { margin-top: 8px; font-size: 12px; color: #ed4245; word-break: break-word; }
   .empty { background: #232428; border: 1px dashed #4e5058; border-radius: 14px; padding: 28px; text-align: center; color: #b5bac1; }
   footer { margin-top: 22px; text-align: center; color: #80848e; font-size: 12.5px; line-height: 1.8; }
+  .votebox { background: #232428; border: 1px solid #2e2f33; border-radius: 14px; padding: 16px; margin-bottom: 18px; }
+  .votebox input { width: 100%; background: #18191c; border: 1px solid #3a3b40; color: #f2f3f5; border-radius: 9px; padding: 11px 13px; font-size: 14px; margin-bottom: 10px; outline: none; }
+  .votebox input:focus { border-color: #5865f2; }
+  .votebox button { width: 100%; background: #5865f2; color: #fff; border: none; border-radius: 9px; padding: 12px; font-size: 15px; font-weight: 700; cursor: pointer; }
+  .votebox button:disabled { background: #4e5058; cursor: wait; }
+  .votemsg { margin-top: 11px; font-size: 13.5px; color: #b5bac1; min-height: 18px; }
+  .vrow { margin-top: 7px; font-size: 13px; padding: 8px 11px; border-radius: 8px; background: #18191c; word-break: break-word; }
+  .vrow.voted { color: #3ba55d; } .vrow.failed { color: #ed4245; }
   @media (max-width: 560px) { .stats { grid-template-columns: repeat(2, 1fr); } h1 { font-size: 20px; } }
 </style>
 </head>
@@ -109,6 +189,14 @@ const dashboardHTML = `<!DOCTYPE html>
     <div class="stat"><div class="num green" id="stVc">—</div><div class="lbl">VC-তে আছে</div></div>
     <div class="stat"><div class="num" id="stOnline">—</div><div class="lbl">অনলাইন</div></div>
     <div class="stat"><div class="num red" id="stErr">—</div><div class="lbl">সমস্যা</div></div>
+  </div>
+  <h2>🗳️ ভোট</h2>
+  <div class="votebox">
+    <input id="voteLink" type="text" placeholder="Voting মেসেজের লিংক দাও (discord.com/channels/...)">
+    <input id="voteBtn" type="text" placeholder="বাটনের নাম (যদি থাকে — না থাকলে খালি রাখো)">
+    <button id="voteGo" onclick="submitVote()">সব আইডি দিয়ে ভোট দাও</button>
+    <div id="voteMsg" class="votemsg"></div>
+    <div id="voteResults"></div>
   </div>
   <h2>👥 অ্যাকাউন্টগুলো</h2>
   <div class="grid" id="grid"><div class="empty">লোড হচ্ছে…</div></div>
@@ -146,6 +234,31 @@ function render(data) {
   grid.innerHTML = html;
   document.getElementById('updated').textContent = 'সর্বশেষ আপডেট: ' + new Date().toLocaleTimeString('bn-BD');
 }
+function submitVote() {
+  var link = document.getElementById('voteLink').value.trim();
+  var label = document.getElementById('voteBtn').value.trim();
+  var msg = document.getElementById('voteMsg');
+  if (!link) { msg.textContent = 'আগে voting লিংক দাও'; return; }
+  msg.textContent = 'ভোট শুরু হচ্ছে…';
+  document.getElementById('voteGo').disabled = true;
+  fetch('/vote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ link: link, buttonLabel: label }) })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      msg.textContent = d.ok ? ('ভোট চলছে — মোট ' + d.total + 'টি আইডি') : ('⚠️ ' + d.error);
+      if (d.ok) { pollVote(); } else { document.getElementById('voteGo').disabled = false; }
+    })
+    .catch(function () { msg.textContent = 'ভোট পাঠানো যায়নি'; document.getElementById('voteGo').disabled = false; });
+}
+function pollVote() {
+  fetch('/vote-status', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+    var el = document.getElementById('voteResults');
+    var html = '';
+    j.results.forEach(function (r) { html += '<div class="vrow ' + r.status + '">' + (r.status === 'voted' ? '✅' : '❌') + ' #' + r.id + ' ' + esc(r.tag || '') + ' — ' + esc(r.detail || r.status) + '</div>'; });
+    el.innerHTML = html;
+    if (j.active) { setTimeout(pollVote, 3000); }
+    else { document.getElementById('voteGo').disabled = false; document.getElementById('voteMsg').textContent = 'ভোট শেষ — ' + j.results.filter(function (r) { return r.status === 'voted'; }).length + '/' + j.results.length + 'টি সফল'; }
+  });
+}
 function load() { fetch('/status', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(render).catch(function () { document.getElementById('grid').innerHTML = '<div class="empty">ডেটা আনা যাচ্ছে না — সার্ভার কি চালু আছে?</div>'; }); }
 load();
 setInterval(load, 5000);
@@ -155,6 +268,30 @@ setInterval(load, 5000);
 
 app.get('/dashboard', (req, res) => {
   res.send(dashboardHTML);
+});
+
+// ভোট শুরু করা — লিংক দিলেই সব টোকেন একটা একটা করে ভোট দেবে
+app.post('/vote', async (req, res) => {
+  const { link, buttonLabel } = req.body || {};
+  const target = parseMessageLink(link);
+  if (!target) return res.status(400).json({ ok: false, error: 'সঠিক Discord মেসেজ লিংক দাও' });
+  if (!VOTE_TOKENS.length) return res.status(400).json({ ok: false, error: 'কোনো ভোট টোকেন সেট করা নেই — Render এ VOTE_TOKEN_1.. দাও' });
+  if (voteJob.active) return res.status(409).json({ ok: false, error: 'একটা ভোট চলছে, শেষ হলে আবার দাও' });
+  voteJob = { active: true, link, startedAt: new Date().toISOString(), results: [] };
+  res.json({ ok: true, message: 'ভোট শুরু হয়েছে', total: VOTE_TOKENS.length });
+  for (let i = 0; i < VOTE_TOKENS.length; i++) {
+    const r = await voteWithToken(VOTE_TOKENS[i], i, target, buttonLabel);
+    voteJob.results.push(r);
+    console.log(`[Vote ${i + 1}/${VOTE_TOKENS.length}] ${r.tag || ('ID ' + r.id)}: ${r.status} — ${r.detail}`);
+    await delay(8000); // একটা একটা করে, ৮ সেকেন্ড গ্যাপ (রেট-লিমিট এড়াতে)
+  }
+  voteJob.active = false;
+  console.log('[Vote] শেষ — সফল: ' + voteJob.results.filter(r => r.status === 'voted').length + '/' + voteJob.results.length);
+});
+
+// ভোটের লাইভ অবস্থা (ড্যাশবোর্ড দেখায়)
+app.get('/vote-status', (req, res) => {
+  res.json(voteJob);
 });
 
 app.listen(port, () => console.log(`Server running on port ${port}`));
