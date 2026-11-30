@@ -52,11 +52,23 @@ const VOTE_TOKENS = [
 // ভোটের কাজের অবস্থা (ড্যাশবোর্ডে দেখানোর জন্য)
 let voteJob = { active: false, link: null, startedAt: null, results: [] };
 
+// সার্ভারে জয়েনের কাজের অবস্থা (ড্যাশবোর্ডে দেখানোর জন্য)
+let joinJob = { active: false, invite: null, startedAt: null, results: [] };
+
 // Discord মেসেজ লিংক থেকে guild/channel/message আইডি বের করা
 function parseMessageLink(link) {
   const m = String(link || '').match(/discord\.com\/channels\/(\d+)\/(\d+)\/(\d+)/);
   if (!m) return null;
   return { guildId: m[1], channelId: m[2], messageId: m[3] };
+}
+
+// সার্ভার ইনভাইট লিংক থেকে কোড বের করা (discord.gg/xxx / discord.com/invite/xxx / শুধু কোড)
+function parseInviteLink(link) {
+  const s = String(link || '').trim();
+  const m = s.match(/(?:discord\.gg\/|discord\.com\/invite\/|discordapp\.com\/invite\/)([A-Za-z0-9-]+)/);
+  if (m) return m[1];
+  if (/^[A-Za-z0-9-]{2,32}$/.test(s)) return s;
+  return null;
 }
 
 // একটা টোকেন দিয়ে ভোট দেওয়া (বাটন থাকলে বাটন, না থাকলে রিঅ্যাকশন)
@@ -91,6 +103,61 @@ async function voteWithToken(token, idx, target, buttonLabel) {
     } else {
       result.status = 'failed';
       result.detail = 'ভোটের বাটন/রিঅ্যাকশন পাওয়া যায়নি';
+    }
+  } catch (e) {
+    result.status = 'failed';
+    result.detail = e.message || 'অজানা এরর';
+  } finally {
+    try { if (client) client.destroy(); } catch (e) {}
+  }
+  return result;
+}
+
+// একটা টোকেন দিয়ে সার্ভারে জয়েন (rules form + onboarding অটো, captcha হলে pending থাকবে)
+async function joinWithToken(token, idx, inviteCode) {
+  const result = { id: idx + 1, tag: null, status: 'failed', detail: '' };
+  let client = null;
+  try {
+    client = new Client({
+      checkUpdate: false,
+      syncStatus: false,
+      patchVoice: false,
+      messageCacheMaxSize: 0,
+      messageCacheLifetime: 0,
+      messageSweepInterval: 0,
+      ws: { properties: { "$os": "Windows", "browser": "Discord Client", "release_channel": "stable" } }
+    });
+    await client.login(token);
+    result.tag = client.user.tag;
+    let guild = null;
+    try {
+      guild = await client.acceptInvite(inviteCode, { bypassOnboarding: true, bypassVerify: true });
+    } catch (e) {
+      // আগেই সার্ভারে থাকলে acceptInvite এরর দিতে পারে — সেটা জয়েন হিসেবেই ধরো
+      if (/already/i.test(e.message || '')) {
+        result.status = 'joined';
+        result.detail = 'আগেই সার্ভারে ছিল';
+        return result;
+      }
+      throw e;
+    }
+    if (!guild || !guild.id) {
+      result.status = 'failed';
+      result.detail = 'ইনভাইটটা সার্ভারের না (DM/গ্রুপ হতে পারে)';
+      return result;
+    }
+    await delay(3000);
+    let pending = false;
+    try {
+      const member = await guild.members.fetch(client.user.id);
+      pending = !!member.pending;
+    } catch (e) {}
+    if (pending) {
+      result.status = 'joined-pending';
+      result.detail = 'জয়েন হয়েছে কিন্তু verify বাকি — captcha থাকলে phone-এ নিজে verify করতে হবে';
+    } else {
+      result.status = 'joined';
+      result.detail = 'সার্ভারে জয়েন হয়েছে' + (guild.name ? ' (' + guild.name + ')' : '');
     }
   } catch (e) {
     result.status = 'failed';
@@ -190,11 +257,20 @@ const dashboardHTML = `<!DOCTYPE html>
     <div class="stat"><div class="num" id="stOnline">—</div><div class="lbl">অনলাইন</div></div>
     <div class="stat"><div class="num red" id="stErr">—</div><div class="lbl">সমস্যা</div></div>
   </div>
+  <h2>🚪 সার্ভারে জয়েন</h2>
+  <div class="votebox">
+    <input id="joinLink" type="text" placeholder="সার্ভারের ইনভাইট লিংক দাও (discord.gg/xxx)">
+    <button id="joinGo" onclick="submitJoin()">সব আইডি দিয়ে সার্ভারে জয়েন করাও</button>
+    <div id="joinMsg" class="votemsg"></div>
+    <div id="joinResults"></div>
+    <div style="margin-top:10px;font-size:12.5px;color:#b5bac1;line-height:1.7;">⚠️ Rules form আর onboarding bot নিজেই করে দেবে। কিন্তু <b style="color:#dbdee1;">captcha (robot verify)</b> থাকলে bot পারবে না — ওই আইডি তে phone-এ নিজে verify করতে হবে, তারপর ভোট দিতে পারবে।</div>
+  </div>
   <h2>🗳️ ভোট</h2>
   <div class="votebox">
     <input id="voteLink" type="text" placeholder="Voting মেসেজের লিংক দাও (discord.com/channels/...)">
     <input id="voteBtn" type="text" placeholder="বাটনের নাম (যদি থাকে — না থাকলে খালি রাখো)">
     <button id="voteGo" onclick="submitVote()">সব আইডি দিয়ে ভোট দাও</button>
+    <button id="joinVoteGo" onclick="submitJoinVote()" style="margin-top:10px;background:#3ba55d;">🚪+🗳️ Join + Vote (দুটোই একসাথে)</button>
     <div id="voteMsg" class="votemsg"></div>
     <div id="voteResults"></div>
   </div>
@@ -234,6 +310,52 @@ function render(data) {
   grid.innerHTML = html;
   document.getElementById('updated').textContent = 'সর্বশেষ আপডেট: ' + new Date().toLocaleTimeString('bn-BD');
 }
+function submitJoin() {
+  var link = document.getElementById('joinLink').value.trim();
+  var msg = document.getElementById('joinMsg');
+  if (!link) { msg.textContent = 'আগে সার্ভারের ইনভাইট লিংক দাও'; return; }
+  msg.textContent = 'জয়েন শুরু হচ্ছে…';
+  document.getElementById('joinGo').disabled = true;
+  fetch('/join', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ invite: link }) })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      msg.textContent = d.ok ? ('জয়েন চলছে — মোট ' + d.total + 'টি আইডি') : ('⚠️ ' + d.error);
+      if (d.ok) { pollJoin(); } else { document.getElementById('joinGo').disabled = false; }
+    })
+    .catch(function () { msg.textContent = 'জয়েন পাঠানো যায়নি'; document.getElementById('joinGo').disabled = false; });
+}
+function pollJoin() {
+  fetch('/join-status', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+    var el = document.getElementById('joinResults');
+    var html = '';
+    j.results.forEach(function (r) {
+      var cls = r.status === 'joined' ? 'voted' : (r.status === 'joined-pending' ? '' : 'failed');
+      var icon = r.status === 'joined' ? '✅' : (r.status === 'joined-pending' ? '⏳' : '❌');
+      html += '<div class="vrow ' + cls + '">' + icon + ' #' + r.id + ' ' + esc(r.tag || '') + ' — ' + esc(r.detail || r.status) + '</div>';
+    });
+    el.innerHTML = html;
+    if (j.active) { setTimeout(pollJoin, 3000); }
+    else { document.getElementById('joinGo').disabled = false; document.getElementById('joinMsg').textContent = 'জয়েন শেষ — ' + j.results.filter(function (r) { return r.status === 'joined'; }).length + 'টি জয়েন, ' + j.results.filter(function (r) { return r.status === 'joined-pending'; }).length + 'টি verify বাকি'; }
+  });
+}
+function submitJoinVote() {
+  var invite = document.getElementById('joinLink').value.trim();
+  var link = document.getElementById('voteLink').value.trim();
+  var label = document.getElementById('voteBtn').value.trim();
+  var msg = document.getElementById('voteMsg');
+  if (!invite) { msg.textContent = 'আগে সার্ভারের ইনভাইট লিংক দাও (উপরের বক্সে)'; return; }
+  if (!link) { msg.textContent = 'আগে voting লিংক দাও'; return; }
+  msg.textContent = 'Join + Vote শুরু হচ্ছে…';
+  document.getElementById('joinVoteGo').disabled = true;
+  document.getElementById('voteGo').disabled = true;
+  fetch('/join-vote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ invite: invite, link: link, buttonLabel: label }) })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      msg.textContent = d.ok ? ('Join + Vote চলছে — মোট ' + d.total + 'টি আইডি') : ('⚠️ ' + d.error);
+      if (d.ok) { pollJoin(); pollVote(); } else { document.getElementById('joinVoteGo').disabled = false; document.getElementById('voteGo').disabled = false; }
+    })
+    .catch(function () { msg.textContent = 'পাঠানো যায়নি'; document.getElementById('joinVoteGo').disabled = false; document.getElementById('voteGo').disabled = false; });
+}
 function submitVote() {
   var link = document.getElementById('voteLink').value.trim();
   var label = document.getElementById('voteBtn').value.trim();
@@ -256,7 +378,7 @@ function pollVote() {
     j.results.forEach(function (r) { html += '<div class="vrow ' + r.status + '">' + (r.status === 'voted' ? '✅' : '❌') + ' #' + r.id + ' ' + esc(r.tag || '') + ' — ' + esc(r.detail || r.status) + '</div>'; });
     el.innerHTML = html;
     if (j.active) { setTimeout(pollVote, 3000); }
-    else { document.getElementById('voteGo').disabled = false; document.getElementById('voteMsg').textContent = 'ভোট শেষ — ' + j.results.filter(function (r) { return r.status === 'voted'; }).length + '/' + j.results.length + 'টি সফল'; }
+    else { document.getElementById('voteGo').disabled = false; document.getElementById('joinVoteGo').disabled = false; document.getElementById('voteMsg').textContent = 'ভোট শেষ — ' + j.results.filter(function (r) { return r.status === 'voted'; }).length + '/' + j.results.length + 'টি সফল'; }
   });
 }
 function load() { fetch('/status', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(render).catch(function () { document.getElementById('grid').innerHTML = '<div class="empty">ডেটা আনা যাচ্ছে না — সার্ভার কি চালু আছে?</div>'; }); }
@@ -292,6 +414,66 @@ app.post('/vote', async (req, res) => {
 // ভোটের লাইভ অবস্থা (ড্যাশবোর্ড দেখায়)
 app.get('/vote-status', (req, res) => {
   res.json(voteJob);
+});
+
+// সার্ভারে জয়েন শুরু করা — ইনভাইট লিংক দিলেই সব ভোট টোকেন একটা একটা করে জয়েন দেবে
+app.post('/join', async (req, res) => {
+  const { invite } = req.body || {};
+  const code = parseInviteLink(invite);
+  if (!code) return res.status(400).json({ ok: false, error: 'সঠিক Discord সার্ভার ইনভাইট লিংক দাও (discord.gg/xxx)' });
+  if (!VOTE_TOKENS.length) return res.status(400).json({ ok: false, error: 'কোনো ভোট টোকেন সেট করা নেই — Render এ VOTE_TOKEN_1.. দাও' });
+  if (joinJob.active || voteJob.active) return res.status(409).json({ ok: false, error: 'একটা কাজ চলছে, শেষ হলে আবার দাও' });
+  joinJob = { active: true, invite, startedAt: new Date().toISOString(), results: [] };
+  res.json({ ok: true, message: 'জয়েন শুরু হয়েছে', total: VOTE_TOKENS.length });
+  for (let i = 0; i < VOTE_TOKENS.length; i++) {
+    const r = await joinWithToken(VOTE_TOKENS[i], i, code);
+    joinJob.results.push(r);
+    console.log(`[Join ${i + 1}/${VOTE_TOKENS.length}] ${r.tag || ('ID ' + r.id)}: ${r.status} — ${r.detail}`);
+    await delay(12000); // একটা একটা করে, ১২ সেকেন্ড গ্যাপ (জয়েন ভারী কাজ, ফ্ল্যাগ এড়াতে)
+  }
+  joinJob.active = false;
+  console.log('[Join] শেষ — জয়েন: ' + joinJob.results.filter(r => r.status === 'joined').length + ', pending: ' + joinJob.results.filter(r => r.status === 'joined-pending').length + '/' + joinJob.results.length);
+});
+
+// জয়েনের লাইভ অবস্থা (ড্যাশবোর্ড দেখায়)
+app.get('/join-status', (req, res) => {
+  res.json(joinJob);
+});
+
+// Join + Vote একসাথে — আগে সার্ভারে জয়েন, তারপর শুধু জয়েন-হওয়া আইডি দিয়ে ভোট
+app.post('/join-vote', async (req, res) => {
+  const { invite, link, buttonLabel } = req.body || {};
+  const code = parseInviteLink(invite);
+  const target = parseMessageLink(link);
+  if (!code) return res.status(400).json({ ok: false, error: 'সঠিক Discord সার্ভার ইনভাইট লিংক দাও' });
+  if (!target) return res.status(400).json({ ok: false, error: 'সঠিক Discord মেসেজ লিংক দাও' });
+  if (!VOTE_TOKENS.length) return res.status(400).json({ ok: false, error: 'কোনো ভোট টোকেন সেট করা নেই — Render এ VOTE_TOKEN_1.. দাও' });
+  if (joinJob.active || voteJob.active) return res.status(409).json({ ok: false, error: 'একটা কাজ চলছে, শেষ হলে আবার দাও' });
+  joinJob = { active: true, invite, startedAt: new Date().toISOString(), results: [] };
+  voteJob = { active: true, link, startedAt: new Date().toISOString(), results: [] };
+  res.json({ ok: true, message: 'Join + Vote শুরু হয়েছে', total: VOTE_TOKENS.length });
+  for (let i = 0; i < VOTE_TOKENS.length; i++) {
+    const r = await joinWithToken(VOTE_TOKENS[i], i, code);
+    joinJob.results.push(r);
+    console.log(`[Join ${i + 1}/${VOTE_TOKENS.length}] ${r.tag || ('ID ' + r.id)}: ${r.status} — ${r.detail}`);
+    await delay(12000);
+  }
+  joinJob.active = false;
+  const joinedIdx = joinJob.results.map((r, i) => (r.status === 'joined' ? i : -1)).filter(i => i >= 0);
+  if (!joinedIdx.length) {
+    voteJob.results.push({ id: 0, tag: null, status: 'failed', detail: 'কোনো আইডি জয়েন হয়নি, তাই ভোট দেওয়া হয়নি' });
+    voteJob.active = false;
+    return;
+  }
+  await delay(5000); // জয়েনের পর একটু বিরতি, তারপর ভোট
+  for (const i of joinedIdx) {
+    const r = await voteWithToken(VOTE_TOKENS[i], i, target, buttonLabel);
+    voteJob.results.push(r);
+    console.log(`[Vote ${i + 1}/${VOTE_TOKENS.length}] ${r.tag || ('ID ' + r.id)}: ${r.status} — ${r.detail}`);
+    await delay(8000);
+  }
+  voteJob.active = false;
+  console.log('[Join+Vote] শেষ — ভোট সফল: ' + voteJob.results.filter(r => r.status === 'voted').length + '/' + voteJob.results.length);
 });
 
 app.listen(port, () => console.log(`Server running on port ${port}`));
