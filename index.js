@@ -153,8 +153,8 @@ async function joinWithToken(token, idx, inviteCode) {
       pending = !!member.pending;
     } catch (e) {}
     if (pending) {
-      result.status = 'joined-pending';
-      result.detail = 'জয়েন হয়েছে কিন্তু verify বাকি — captcha থাকলে phone-এ নিজে verify করতে হবে';
+      result.status = 'captcha-pending';
+      result.detail = 'Captcha বাকি আছে — phone-এ login করে solve করো';
     } else {
       result.status = 'joined';
       result.detail = 'সার্ভারে জয়েন হয়েছে' + (guild.name ? ' (' + guild.name + ')' : '');
@@ -237,7 +237,7 @@ const dashboardHTML = `<!DOCTYPE html>
   .votebox button:disabled { background: #4e5058; cursor: wait; }
   .votemsg { margin-top: 11px; font-size: 13.5px; color: #b5bac1; min-height: 18px; }
   .vrow { margin-top: 7px; font-size: 13px; padding: 8px 11px; border-radius: 8px; background: #18191c; word-break: break-word; }
-  .vrow.voted { color: #3ba55d; } .vrow.failed { color: #ed4245; }
+  .vrow.voted { color: #3ba55d; } .vrow.failed { color: #ed4245; } .vrow.captcha-pending { color: #faa81a; }
   @media (max-width: 560px) { .stats { grid-template-columns: repeat(2, 1fr); } h1 { font-size: 20px; } }
 </style>
 </head>
@@ -263,7 +263,7 @@ const dashboardHTML = `<!DOCTYPE html>
     <button id="joinGo" onclick="submitJoin()">সব আইডি দিয়ে সার্ভারে জয়েন করাও</button>
     <div id="joinMsg" class="votemsg"></div>
     <div id="joinResults"></div>
-    <div style="margin-top:10px;font-size:12.5px;color:#b5bac1;line-height:1.7;">⚠️ Rules form আর onboarding bot নিজেই করে দেবে। কিন্তু <b style="color:#dbdee1;">captcha (robot verify)</b> থাকলে bot পারবে না — ওই আইডি তে phone-এ নিজে verify করতে হবে, তারপর ভোট দিতে পারবে।</div>
+    <div style="margin-top:10px;font-size:12.5px;color:#b5bac1;line-height:1.7;">⚠️ Rules form আর onboarding bot নিজেই করে দেবে। <b style="color:#dbdee1;">Captcha</b> থাকলে bot কিছু করবে না — শুধু ওই ID এর নাম দেখাবে "Captcha বাকি আছে" বলে। তুমি phone-এ login করে captcha solve করবা, তারপর ওই ID ভোট দিতে পারবে।</div>
   </div>
   <h2>🗳️ ভোট</h2>
   <div class="votebox">
@@ -329,13 +329,13 @@ function pollJoin() {
     var el = document.getElementById('joinResults');
     var html = '';
     j.results.forEach(function (r) {
-      var cls = r.status === 'joined' ? 'voted' : (r.status === 'joined-pending' ? '' : 'failed');
-      var icon = r.status === 'joined' ? '✅' : (r.status === 'joined-pending' ? '⏳' : '❌');
+      var cls = r.status === 'joined' ? 'voted' : (r.status === 'captcha-pending' ? 'captcha-pending' : 'failed');
+      var icon = r.status === 'joined' ? '✅' : (r.status === 'captcha-pending' ? '⚠️' : '❌');
       html += '<div class="vrow ' + cls + '">' + icon + ' #' + r.id + ' ' + esc(r.tag || '') + ' — ' + esc(r.detail || r.status) + '</div>';
     });
     el.innerHTML = html;
     if (j.active) { setTimeout(pollJoin, 3000); }
-    else { document.getElementById('joinGo').disabled = false; document.getElementById('joinMsg').textContent = 'জয়েন শেষ — ' + j.results.filter(function (r) { return r.status === 'joined'; }).length + 'টি জয়েন, ' + j.results.filter(function (r) { return r.status === 'joined-pending'; }).length + 'টি verify বাকি'; }
+    else { document.getElementById('joinGo').disabled = false; document.getElementById('joinMsg').textContent = 'জয়েন শেষ — ' + j.results.filter(function (r) { return r.status === 'joined'; }).length + 'টি জয়েন, ' + j.results.filter(function (r) { return r.status === 'captcha-pending'; }).length + 'টি captcha বাকি'; }
   });
 }
 function submitJoinVote() {
@@ -375,7 +375,7 @@ function pollVote() {
   fetch('/vote-status', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
     var el = document.getElementById('voteResults');
     var html = '';
-    j.results.forEach(function (r) { html += '<div class="vrow ' + r.status + '">' + (r.status === 'voted' ? '✅' : '❌') + ' #' + r.id + ' ' + esc(r.tag || '') + ' — ' + esc(r.detail || r.status) + '</div>'; });
+    j.results.forEach(function (r) { html += '<div class="vrow ' + r.status + '">' + (r.status === 'voted' ? '✅' : (r.status === 'captcha-pending' ? '⚠️' : '❌')) + ' #' + r.id + ' ' + esc(r.tag || '') + ' — ' + esc(r.detail || r.status) + '</div>'; });
     el.innerHTML = html;
     if (j.active) { setTimeout(pollVote, 3000); }
     else { document.getElementById('voteGo').disabled = false; document.getElementById('joinVoteGo').disabled = false; document.getElementById('voteMsg').textContent = 'ভোট শেষ — ' + j.results.filter(function (r) { return r.status === 'voted'; }).length + '/' + j.results.length + 'টি সফল'; }
@@ -432,7 +432,7 @@ app.post('/join', async (req, res) => {
     await delay(12000); // একটা একটা করে, ১২ সেকেন্ড গ্যাপ (জয়েন ভারী কাজ, ফ্ল্যাগ এড়াতে)
   }
   joinJob.active = false;
-  console.log('[Join] শেষ — জয়েন: ' + joinJob.results.filter(r => r.status === 'joined').length + ', pending: ' + joinJob.results.filter(r => r.status === 'joined-pending').length + '/' + joinJob.results.length);
+  console.log('[Join] শেষ — জয়েন: ' + joinJob.results.filter(r => r.status === 'joined').length + ', captcha বাকি: ' + joinJob.results.filter(r => r.status === 'captcha-pending').length + '/' + joinJob.results.length);
 });
 
 // জয়েনের লাইভ অবস্থা (ড্যাশবোর্ড দেখায়)
@@ -465,6 +465,12 @@ app.post('/join-vote', async (req, res) => {
     voteJob.active = false;
     return;
   }
+  // জয়েন হয়নি এমন আইডি — bot কিছু করবে না, শুধু নাম দেখাবে
+  joinJob.results.forEach((r) => {
+    if (r.status === 'joined') return;
+    if (r.status === 'captcha-pending') voteJob.results.push({ id: r.id, tag: r.tag, status: 'captcha-pending', detail: 'Captcha বাকি আছে — vote দেওয়া হয়নি' });
+    else voteJob.results.push({ id: r.id, tag: r.tag, status: 'failed', detail: 'Join হয়নি — vote দেওয়া হয়নি' });
+  });
   await delay(5000); // জয়েনের পর একটু বিরতি, তারপর ভোট
   for (const i of joinedIdx) {
     const r = await voteWithToken(VOTE_TOKENS[i], i, target, buttonLabel);
