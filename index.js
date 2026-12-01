@@ -179,8 +179,8 @@ TOKENS.forEach((token, index) => {
         messageCacheMaxSize: 0, // র‍্যাম বাঁচাতে মেসেজ ক্যাশ বন্ধ
         messageCacheLifetime: 0,
         messageSweepInterval: 0,
-        // 🚨 ফিক্সড: \$os সরিয়ে জাস্ট '\$os' স্ট্রিং ফরম্যাটে দেওয়া হয়েছে যাতে কোনো সিনট্যাক্স এরর না আসে
-        ws: { properties: { "\$os": "Windows", "browser": "Discord Client", "release_channel": "stable" } }
+        // 🛡️ Anti-detection: আসল Discord Desktop Client-এর মতো পরিচয়
+        ws: { properties: { os: 'Windows', browser: 'Discord Client', release_channel: 'stable' } }
       });
 
       client.on('error', (err) => {
@@ -189,6 +189,7 @@ TOKENS.forEach((token, index) => {
       });
 
       // ভিসি-তে জয়েন করার ফাংশন
+      let vcFailCount = 0;
       const connectToVC = async () => {
         try {
           const channel = await client.channels.fetch(VC_ID);
@@ -199,6 +200,7 @@ TOKENS.forEach((token, index) => {
               selfVideo: false // ক্যামেরা অফ থাকবে র‍্যাম বাঁচাতে
             });
             console.log(`[ID ${index + 1}] ${client.user.tag} আনমিউট অবস্থায় ভিসি-তে জয়েন করেছে।`);
+            vcFailCount = 0;
             states[index].status = 'in-vc';
             states[index].vcSince = new Date().toISOString();
             states[index].error = null;
@@ -211,7 +213,7 @@ TOKENS.forEach((token, index) => {
                   connection.setSpeaking(true);
                   setTimeout(() => { try { connection.setSpeaking(false); } catch(e){} }, 1000);
                 } catch (e) {}
-                setTimeout(keepVoiceAlive, 25000); // প্রতি ২৫ সেকেন্ড পর পর ফেক সিগন্যাল
+                setTimeout(keepVoiceAlive, 20000 + Math.random() * 10000); // ২০–৩০ সেকেন্ডের মধ্যে র‍্যান্ডম (নির্দিষ্ট সময় পরপর হলে ধরা পড়ে)
               };
               keepVoiceAlive();
             }
@@ -219,7 +221,9 @@ TOKENS.forEach((token, index) => {
         } catch (err) {
           console.error(`[ID ${index + 1}] ভিসি জয়েন এরর:`, err.message);
           if (states[index].status !== 'in-vc') { states[index].status = 'error'; states[index].error = err.message; }
-          setTimeout(connectToVC, 15000); // এরর আসলে ১৫ সেকেন্ড পর আবার ট্রাই করবে
+          vcFailCount++;
+          const waitMs = vcFailCount >= 5 ? 60000 : 15000;
+          setTimeout(connectToVC, waitMs); // বারবার ব্যর্থ হলে ৬০ সেকেন্ড বিরতি
         }
       };
 
@@ -248,7 +252,7 @@ TOKENS.forEach((token, index) => {
           states[index].status = 'error';
           states[index].error = 'লগইন ব্যর্থ — টোকেন চেক করো';
         });
-      }, index * 6000);
+      }, index * 6000 + Math.floor(Math.random() * 4000));
     } catch (err) {
       console.error(`[ID ${index + 1}] সেটআপ এরর:`, err.message);
       states[index].status = 'error';
