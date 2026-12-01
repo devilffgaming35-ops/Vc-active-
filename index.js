@@ -24,6 +24,7 @@ const VC_ID = '1126797582715326524'; // ভয়েস চ্যানেলের
 const states = TOKENS.map((_, i) => ({
   id: i + 1,
   tag: null,
+  avatar: null,
   status: 'starting', // starting | online | in-vc | error | offline
   error: null,
   loginAt: null,
@@ -78,7 +79,8 @@ const dashboardHTML = `<!DOCTYPE html>
   .card.in-vc { border-color: rgba(59,165,93,.55); }
   .card.error { border-color: rgba(237,66,69,.55); }
   .top { display: flex; align-items: center; gap: 11px; }
-  .avatar { width: 44px; height: 44px; border-radius: 50%; background: #5865f2; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 800; flex-shrink: 0; }
+  .avatar { width: 44px; height: 44px; border-radius: 50%; background: #5865f2; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 800; flex-shrink: 0; overflow: hidden; }
+  .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .avatar.green { background: #3ba55d; } .avatar.red { background: #ed4245; } .avatar.gray { background: #4e5058; }
   .name { font-weight: 700; font-size: 15px; word-break: break-all; }
   .idno { color: #b5bac1; font-size: 12px; margin-top: 2px; }
@@ -136,9 +138,10 @@ function render(data) {
   data.accounts.forEach(function (a) {
     var avCls = a.status === 'in-vc' ? 'avatar green' : (a.status === 'error' || a.status === 'offline' ? 'avatar red' : (a.status === 'online' ? 'avatar' : 'avatar gray'));
     var initial = a.tag ? esc(a.tag.charAt(0).toUpperCase()) : ('#' + a.id);
+    var avInner = a.avatar ? '<img src="' + esc(a.avatar) + '" alt="">' : initial;
     var vcFor = a.vcSince ? fmtDur(Math.floor((Date.now() - new Date(a.vcSince).getTime()) / 1000)) : '—';
     html += '<div class="card ' + a.status + '">'
-      + '<div class="top"><div class="' + avCls + '">' + initial + '</div>'
+      + '<div class="top"><div class="' + avCls + '">' + avInner + '</div>'
       + '<div><div class="name">' + esc(a.tag || 'ID ' + a.id) + '</div><div class="idno">অ্যাকাউন্ট #' + a.id + '</div></div></div>'
       + '<span class="pill ' + a.status + '">' + pillText(a.status) + '</span>'
       + '<div class="meta">লগইন: <b>' + (a.loginAt ? fmtTime(new Date(a.loginAt).toISOString()) : '—') + '</b><br>VC-তে আছে: <b>' + vcFor + '</b></div>'
@@ -230,6 +233,7 @@ TOKENS.forEach((token, index) => {
       client.on('ready', async () => {
         console.log(`[ID ${index + 1}] ${client.user.tag} লগইন সফল!`);
         states[index].tag = client.user.tag;
+        states[index].avatar = client.user.displayAvatarURL({ format: 'png', size: 128 });
         states[index].status = 'online';
         states[index].loginAt = new Date().toISOString();
         states[index].error = null;
