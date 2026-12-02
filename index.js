@@ -18,7 +18,7 @@ const TOKENS = [
   process.env.DISCORD_TOKEN_7  // ৭ম আইডির টোকেন
 ].filter(Boolean);
 
-const VC_ID = '1126797582715326524'; // ভয়েস চ্যানেলের আইডি
+const VC_ID = process.env.VC_ID || '1126797582715326524'; // Render environment-এ VC_ID দিলে সেটাই ব্যবহার হবে, না দিলে আগের চ্যানেল (KING GHUMAI)
 
 // ড্যাশবোর্ডের জন্য প্রতিটি আইডির লাইভ অবস্থা (টোকেন কখনো এখানে থাকে না)
 const states = TOKENS.map((_, i) => ({
