@@ -271,8 +271,7 @@ TOKENS.forEach((token, index) => {
             states[index].vcSince = null;
             rejoinTimer = setTimeout(() => { rejoinTimer = null; connectToVC(); }, 3000);
           } catch (e) {}
-        });
-    
+        });    
 
       // আইডিগুলো একসাথে লগইন হয়ে ডিসকর্ডের রেট-লিমিটে পড়া এড়াতে ৬ সেকেন্ডের গ্যাপ
       setTimeout(() => {
