@@ -43,6 +43,7 @@ app.get('/status', (req, res) => {
     service: 'Vc-active--3',
     vcId: VC_ID,
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+    heapMB: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
     startedAt: new Date(startedAt).toISOString(),
     totalAccounts: TOKENS.length,
     inVc: inVc,
@@ -170,6 +171,15 @@ const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // একটা আইডির এররে পুরো সার্ভার যাতে না মরে (ক্র্যাশ আইসোলেশন)
 process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err && err.message ? err.message : err));
 process.on('uncaughtException', (err) => console.error('Uncaught exception:', err && err.message ? err.message : err));
+// হিপ ওয়াচডগ — মেমোরি লিক থেকে বাঁচতে: হিপ ৩০০MB ছাড়ালে OOM হওয়ার আগেই নিজে থেকে ক্লিন রিস্টার্ট (Render আবার চালু করবে)
+const HEAP_LIMIT_MB = 300;
+setInterval(() => {
+  const heapMB = process.memoryUsage().heapUsed / 1024 / 1024;
+  if (heapMB > HEAP_LIMIT_MB) {
+    console.log(`Heap ${Math.round(heapMB)}MB ছাড়িয়েছে — OOM এড়াতে ক্লিন রিস্টার্ট নিচ্ছি...`);
+    process.exit(0);
+  }
+}, 30000);
 
 // প্রতিটি টোকেনকে এক এক করে রান করানোর ফাংশন
 TOKENS.forEach((token, index) => {
@@ -212,6 +222,7 @@ TOKENS.forEach((token, index) => {
             if (connection) {
               const keepVoiceAlive = () => {
                 if (client.ws.status !== 0) return;
+                if (states[index].status !== 'in-vc') return; // VC থেকে সরানো হলে পুরনো লুপ থেমে যাবে
                 try {
                   connection.setSpeaking(true);
                   setTimeout(() => { try { connection.setSpeaking(false); } catch(e){} }, 1000);
@@ -248,6 +259,20 @@ TOKENS.forEach((token, index) => {
         states[index].vcSince = null;
         setTimeout(() => client.login(token).catch(e => {}), 7000);
       });
+    // কেউ VC থেকে ডিসকানেক্ট করলে বা অন্য VC-তে মুভ করলে আবার জয়েন করবে
+        let rejoinTimer = null;
+        client.on('voiceStateUpdate', (oldState, newState) => {
+          try {
+            if (!client.user || newState.id !== client.user.id) return; // শুধু নিজের ভয়েস স্টেট দেখবে
+            if (newState.channelId === VC_ID) return; // ঠিক VC-তেই আছে, কিছু করার নেই
+            if (rejoinTimer) return; // রিজয়েন already scheduled
+            console.log(`[ID ${index + 1}] VC থেকে সরানো হয়েছে — ৩ সেকেন্ড পর আবার জয়েন করছে...`);
+            states[index].status = 'online';
+            states[index].vcSince = null;
+            rejoinTimer = setTimeout(() => { rejoinTimer = null; connectToVC(); }, 3000);
+          } catch (e) {}
+        });
+    
 
       // আইডিগুলো একসাথে লগইন হয়ে ডিসকর্ডের রেট-লিমিটে পড়া এড়াতে ৬ সেকেন্ডের গ্যাপ
       setTimeout(() => {
