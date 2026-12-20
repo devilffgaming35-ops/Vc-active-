@@ -1,4 +1,4 @@
-const { Client } = require('discord.js-selfbot-v13');
+const { Client, RichPresence } = require('discord.js-selfbot-v13');
 const express = require('express');
 const app = express();
 app.use(express.json());
@@ -19,6 +19,13 @@ const TOKENS = [
 ].filter(Boolean);
 
 const VC_ID = process.env.VC_ID || '1126797582715326524'; // Render environment-এ VC_ID দিলে সেটাই ব্যবহার হবে, না দিলে আগের চ্যানেল (KING GHUMAI)
+
+// Custom Rich Presence — সব আইডিতে একই (শুধু login/relogin-এর সময় একবার set হয়, তাই বাড়তি RAM প্রায় লাগে না)
+const PRESENCE_NAME = 'চিঠি ঘর 💌';
+const PRESENCE_IMAGE = 'https://cdn.discordapp.com/icons/1313863493358714951/b371703ba9602b64b6b9fb39097e4bc8.png?size=512';
+const PRESENCE_BUTTON_LABEL = 'Join Now';
+const PRESENCE_BUTTON_URL = 'https://discord.gg/Cy4UkmMp8x';
+const PRESENCE_START_TIMESTAMP = 1733319867220; // ৪ ডিসেম্বর ২০২৪, সন্ধ্যা ৭:৪৪ (বাংলাদেশ সময়) — সার্ভার শুরুর সময়
 
 // ড্যাশবোর্ডের জন্য প্রতিটি আইডির লাইভ অবস্থা (টোকেন কখনো এখানে থাকে না)
 const states = TOKENS.map((_, i) => ({
@@ -181,6 +188,26 @@ setInterval(() => {
   }
 }, 30000);
 
+// Custom Rich Presence set করার ফাংশন — ব্যর্থ হলেও VC-র কাজ থামবে না
+const applyRichPresence = (client, index) => {
+  try {
+    const presence = new RichPresence(client)
+      .setType('WATCHING')
+      .setName(PRESENCE_NAME)
+      .setStartTimestamp(PRESENCE_START_TIMESTAMP)
+      .setAssetsLargeImage(PRESENCE_IMAGE)
+      .setAssetsLargeText(PRESENCE_NAME)
+      .addButton(PRESENCE_BUTTON_LABEL, PRESENCE_BUTTON_URL);
+    const result = client.user.setActivity(presence);
+    if (result && typeof result.catch === 'function') {
+      result.catch((err) => console.error(`[ID ${index + 1}] Rich Presence এরর:`, err.message));
+    }
+    console.log(`[ID ${index + 1}] Rich Presence set হয়েছে: Watching ${PRESENCE_NAME}`);
+  } catch (err) {
+    console.error(`[ID ${index + 1}] Rich Presence এরর:`, err.message);
+  }
+};
+
 // প্রতিটি টোকেনকে এক এক করে রান করানোর ফাংশন
 TOKENS.forEach((token, index) => {
   const startClient = async () => {
@@ -248,6 +275,7 @@ TOKENS.forEach((token, index) => {
         states[index].status = 'online';
         states[index].loginAt = new Date().toISOString();
         states[index].error = null;
+        applyRichPresence(client, index);
         await delay(3000); // লগইন হওয়ার ৩ সেকেন্ড পর ভিসি-তে হিট করবে
         await connectToVC();
       });
