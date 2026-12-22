@@ -238,13 +238,10 @@ TOKENS.forEach((token, index) => {
       makeCache: Options.cacheWithLimits({
         ...Options.defaultMakeCacheSettings,
         MessageManager: 0,
-        PresenceManager: 0,
         ReactionManager: 0,
         ReactionUserManager: 0,
         GuildScheduledEventManager: 0,
-        ThreadMemberManager: 0,
-        UserManager: 200,
-        VoiceStateManager: 300
+        ThreadMemberManager: 0
       }),
       messageCacheLifetime: 0,
       messageSweepInterval: 0,
@@ -350,7 +347,9 @@ TOKENS.forEach((token, index) => {
   const destroyStaleConnection = async () => {
     const conn = client.voice && client.voice.connection;
     if (!conn) return;
-    try { conn.disconnect(); } catch (e) {}
+    // leave packet পাঠানো যাবে না (disconnect() পাঠায়) — তাতে পরের join-এর সঙ্গে race/rate-limit হতে পারে।
+    // শুধু local cleanup করে fresh join করা হয়।
+    try { if (typeof conn._disconnect === 'function') conn._disconnect(); } catch (e) {}
     try { client.voice.connection = null; } catch (e) {}
     await delay(2000);
   };
