@@ -1,4 +1,4 @@
-const { Client, RichPresence, Options } = require('discord.js-selfbot-v13');
+const { Client, RichPresence } = require('discord.js-selfbot-v13');
 const express = require('express');
 const app = express();
 app.use(express.json());
@@ -234,15 +234,7 @@ TOKENS.forEach((token, index) => {
       checkUpdate: false,
       syncStatus: false,
       patchVoice: true, // ভয়েস প্রোটোকল স্ট্যাবল রাখার জন্য
-      // র‍্যাম বাঁচাতে অপ্রয়োজনীয় ক্যাশ বন্ধ/সীমিত (Render free 512MB)
-      makeCache: Options.cacheWithLimits({
-        ...Options.defaultMakeCacheSettings,
-        MessageManager: 0,
-        ReactionManager: 0,
-        ReactionUserManager: 0,
-        GuildScheduledEventManager: 0,
-        ThreadMemberManager: 0
-      }),
+      messageCacheMaxSize: 0, // র‍্যাম বাঁচাতে মেসেজ ক্যাশ বন্ধ
       messageCacheLifetime: 0,
       messageSweepInterval: 0,
       // 🛡️ Anti-detection: আসল Discord Desktop Client-এর মতো পরিচয়
@@ -374,7 +366,7 @@ TOKENS.forEach((token, index) => {
           await destroyStaleConnection();
         }
 
-        const channel = client.channels.cache.get(VC_ID) || await client.channels.fetch(VC_ID);
+        const channel = await client.channels.fetch(VC_ID);
         if (!channel) throw new Error('VC চ্যানেল পাওয়া যায়নি');
 
         conn = await Promise.race([
@@ -401,8 +393,8 @@ TOKENS.forEach((token, index) => {
         stopKeepAlive();
         markNotInVC('error', err.message);
         vcFailCount++;
-        // ধীরে ধীরে backoff: 15s → 30s → 60s → 120s (সর্বোচ্চ), সঙ্গে jitter + stagger
-        const backoff = Math.min(120000, 15000 * Math.pow(2, vcFailCount - 1));
+        // ধীরে ধীরে backoff: 15s → 30s → 60s (সর্বোচ্চ), সঙ্গে jitter + stagger
+        const backoff = Math.min(60000, 15000 * Math.pow(2, vcFailCount - 1));
         scheduleRejoin(backoff + staggerMs + Math.floor(Math.random() * 5000));
       }
     })();
