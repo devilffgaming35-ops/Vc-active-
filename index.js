@@ -1,4 +1,8 @@
 const { Client, RichPresence } = require('discord.js-selfbot-v13');
+// Nijer voice glue: login/gateway purano library, voice join official @discordjs/voice
+// (discord.js team-er package, DAVE E2EE support shoho). Kono third-party selfbot fork na.
+const { joinVoiceChannel, entersState, VoiceConnectionStatus } = require('@discordjs/voice');
+const SILENCE_FRAME = Buffer.from([0xf8, 0xff, 0xfe]); // Opus silence packet
 const express = require('express');
 const app = express();
 app.use(express.json());
@@ -246,10 +250,11 @@ TOKENS.forEach((token, index) => {
       let retryTimer = null;
       let keepAliveTimer = null;
 
+      let voiceConnection = null;
+
       const isActuallyInVC = () => {
         try {
-          const conn = client.voice && client.voice.connection;
-          return !!(conn && conn.status === 0 && conn.channel && conn.channel.id === VC_ID);
+          return !!(voiceConnection && voiceConnection.state.status === VoiceConnectionStatus.Ready);
         } catch (e) { return false; }
       };
 
@@ -258,16 +263,19 @@ TOKENS.forEach((token, index) => {
         retryTimer = setTimeout(() => { retryTimer = null; connectToVC(); }, waitMs);
       };
 
-      const startKeepAlive = (connection) => {
+      // Keep-alive: speaking pulse + ekta Opus silence packet (DAVE encrypt @discordjs/voice nije kore)
+      const startKeepAlive = () => {
         if (keepAliveTimer) return;
         const tick = () => {
           keepAliveTimer = null;
           if (client.ws.status !== 0) return;
-          if (states[index].status !== 'in-vc') return;
-          try {
-            connection.setSpeaking(true);
-            setTimeout(() => { try { connection.setSpeaking(false); } catch (e) {} }, 1000);
-          } catch (e) {}
+          if (isActuallyInVC()) {
+            try {
+              voiceConnection.setSpeaking(true);
+              voiceConnection.playOpusPacket(SILENCE_FRAME);
+              setTimeout(() => { try { voiceConnection.setSpeaking(false); } catch (e) {} }, 1000);
+            } catch (e) {}
+          }
           keepAliveTimer = setTimeout(tick, 20000 + Math.random() * 10000);
         };
         keepAliveTimer = setTimeout(tick, 20000 + Math.random() * 10000);
@@ -277,38 +285,47 @@ TOKENS.forEach((token, index) => {
         if (joining) return joining;
         const attempt = (async () => {
           try {
+            if (isActuallyInVC()) return;
             const channel = await client.channels.fetch(VC_ID);
-            if (channel) {
-              const connection = await client.voice.joinChannel(channel, {
-                selfMute: false,
-                selfDeaf: false,
-                selfVideo: false
-              });
-              // joinChannel reconnecting connection থাকলে সঙ্গে সঙ্গে resolve করে দেয়।
-              // CONNECTED (status 0) হওয়া পর্যন্ত অপেক্ষা — না হলে in-vc বলা যাবে না (stale status-এর কারণ),
-              // আবার connection-টা ভাঙাও যাবে না, ওটা background-এ reconnect হতে থাকে।
-              let verified = false;
-              for (let i = 0; i < 60; i++) {
-                if (connection && connection.status === 0 && connection.channel && connection.channel.id === VC_ID) { verified = true; break; }
-                if (connection && connection.status === 4) break;
-                await delay(500);
-              }
-              if (!verified) throw new Error('ভিসি connection যাচাই হয়নি');
-              console.log(`[ID ${index + 1}] ${client.user.tag} আনমিউট অবস্থায় ভিসি-তে জয়েন করেছে।`);
-              vcFailCount = 0;
-              states[index].status = 'in-vc';
-              if (!states[index].vcSince) states[index].vcSince = new Date().toISOString();
-              states[index].error = null;
-              startKeepAlive(connection);
+            if (!channel || !channel.guild) throw new Error('VC channel/guild pawa jay nai');
+            if (voiceConnection && voiceConnection.state.status !== VoiceConnectionStatus.Destroyed) {
+              try { voiceConnection.destroy(); } catch (e) {}
             }
+            // group alada na dile 5 account ek guild-e ek connection-e collide korto
+            voiceConnection = joinVoiceChannel({
+              channelId: VC_ID,
+              guildId: channel.guild.id,
+              group: 'account-' + (index + 1),
+              adapterCreator: channel.guild.voiceAdapterCreator,
+              selfMute: false,
+              selfDeaf: false,
+              daveEncryption: true
+            });
+            voiceConnection.on('error', (err) => {
+              console.error(`[ID ${index + 1}] voice connection error:`, err.message);
+            });
+            voiceConnection.on(VoiceConnectionStatus.Disconnected, () => {
+              if (states[index].status === 'in-vc') {
+                states[index].status = 'online';
+                states[index].vcSince = null;
+              }
+              scheduleRetry(5000 + index * 2000);
+            });
+            // Ready mane voice gateway + UDP + DAVE handshake shesh — tokhoni in-vc
+            await entersState(voiceConnection, VoiceConnectionStatus.Ready, 30000);
+            console.log(`[ID ${index + 1}] ${client.user.tag} unmuted obosthai VC-te join koreche (DAVE).`);
+            vcFailCount = 0;
+            states[index].status = 'in-vc';
+            if (!states[index].vcSince) states[index].vcSince = new Date().toISOString();
+            states[index].error = null;
+            startKeepAlive();
           } catch (err) {
-            console.error(`[ID ${index + 1}] ভিসি জয়েন এরর:`, err.message);
+            console.error(`[ID ${index + 1}] VC join error:`, err.message);
             states[index].status = 'error';
             states[index].vcSince = null;
             states[index].error = err.message;
             vcFailCount++;
             const waitMs = vcFailCount >= 5 ? 60000 : 15000;
-            // attempt শেষ হওয়ার পর schedule (joining তখনো set থাকায় সরাসরি ডাকলে আটকে যেত)
             setTimeout(() => scheduleRetry(waitMs + index * 2000), 0);
           }
         })();
