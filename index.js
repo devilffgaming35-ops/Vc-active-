@@ -268,7 +268,15 @@ const applyRichPresence = (client, index) => {
 
 // প্রতিটি টোকেনকে এক এক করে রান করানোর ফাংশন
 TOKENS.forEach((token, index) => {
-  const startClient = async () => {
+  // Generation guard: account restart hole purano client-er timer/event
+  // jeno notun client-er state na bodlay. Ek account-er restart onno
+  // account-ke disturb kore na (prottekta alada closure).
+  let generation = 0;
+  let loginFailCount = 0;
+  const startClient = async (loginDelayMs) => {
+    generation++;
+    const myGen = generation;
+    const isCurrent = () => myGen === generation;
     try {
       const client = new Client({
         checkUpdate: false,
@@ -321,8 +329,23 @@ TOKENS.forEach((token, index) => {
       let retryTimer = null;
       let retryAt = 0;
       let keepAliveTimer = null;
+      let healthTimer = null;
+      let rejoinTimer = null;
+      let shardBadSince = null;
+      let restarting = false;
 
       let voiceConnection = null;
+
+      // Asol gateway shard (manager status na — shard morleo manager
+      // status READY/0 theke jay, tai wsStatus diye bojha jay na).
+      // Status: 0=READY, 5=DISCONNECTED.
+      const getShard = () => {
+        try { return client.ws.shards && client.ws.shards.first(); } catch (e) { return null; }
+      };
+      const shardReady = () => {
+        const shard = getShard();
+        return !!(shard && shard.status === 0);
+      };
 
       const isActuallyInVC = () => {
         try {
@@ -337,7 +360,7 @@ TOKENS.forEach((token, index) => {
         if (retryTimer && retryAt <= at) return;
         if (retryTimer) clearTimeout(retryTimer);
         retryAt = at;
-        retryTimer = setTimeout(() => { retryTimer = null; retryAt = 0; connectToVC(); }, waitMs);
+        retryTimer = setTimeout(() => { retryTimer = null; retryAt = 0; if (isCurrent()) connectToVC(); }, waitMs);
       };
 
       // Purano/aborted connection fele dao, jate porer join ekdom fresh hoy.
@@ -350,12 +373,38 @@ TOKENS.forEach((token, index) => {
         }
       };
 
+      // ROOT CAUSE FIX: gateway shard DISCONNECTED (5) hoye gele library
+      // majhe majhe nije reconnect kore na (manager status READY/0 theke
+      // jay bole amader wait-o pass korto, kintu adapter sendPayload false
+      // diye prottek join reason 1-e fail korto — account chirodin atke).
+      // Shard beshikhon ready na thakle shudhu ei account-er client destroy
+      // kore fresh login kori; onno account gula cholei thake.
+      const restartAccount = (reason) => {
+        if (!isCurrent() || restarting) return;
+        restarting = true;
+        generation++; // purano client-er shob timer/event ekhon stale
+        console.log(`[ID ${index + 1}] gateway shard atke ache (${reason}) — client destroy kore fresh login korchi`);
+        if (retryTimer) clearTimeout(retryTimer);
+        if (keepAliveTimer) clearTimeout(keepAliveTimer);
+        if (rejoinTimer) clearTimeout(rejoinTimer);
+        if (healthTimer) clearInterval(healthTimer);
+        destroyVoiceConnection();
+        try { client.destroy(); } catch (e) {}
+        states[index].status = 'starting';
+        states[index].vcSince = null;
+        states[index].connStatus = null;
+        states[index].error = 'gateway shard disconnected — fresh login hocche';
+        // Stagger: koyekta account ekshathe restart holeo identify ekshathe na pore
+        setTimeout(() => startClient(0), 5000 + index * 4000);
+      };
+
       // Keep-alive: speaking pulse + ekta Opus silence packet (DAVE encrypt @discordjs/voice nije kore)
       const startKeepAlive = () => {
         if (keepAliveTimer) return;
         const tick = () => {
           keepAliveTimer = null;
-          if (client.ws.status === 0 && isActuallyInVC()) {
+          if (!isCurrent()) return;
+          if (shardReady() && isActuallyInVC()) {
             try {
               voiceConnection.setSpeaking(true);
               voiceConnection.playOpusPacket(SILENCE_FRAME);
@@ -380,6 +429,7 @@ TOKENS.forEach((token, index) => {
 
       const connectToVC = () => enqueueJoin(() => connectToVCInner());
       const connectToVCInner = () => {
+        if (!isCurrent()) return Promise.resolve(); // restart hoye geche, purano join batil
         if (joining) {
           // Join cholakalin retry fire hole timer consume hoye jeto, account stuck thakto.
           // Ekhon mone rakhi — attempt shesh hole abar retry schedule hobe.
@@ -393,16 +443,23 @@ TOKENS.forEach((token, index) => {
             states[index].attempts++;
             states[index].lastAttemptAt = new Date().toISOString();
             // reason 1 = AdapterUnavailable: shard READY (0) na thakle
-            // sendPayload false dey. Join-er age gateway READY howa porjonto opekkha.
+            // sendPayload false dey. Manager status (wsStatus) shard morleo
+            // 0 theke jay, tai asol shard status dekhe opekkha kori.
+            // 30s-e ready na hole fail — health check 90s bad thakle
+            // account restart kore fresh login korbe.
             states[index].wsStatus = client.ws.status;
             const wsWaitStart = Date.now();
-            while (client.ws.status !== 0 && Date.now() - wsWaitStart < 60000) {
+            while (!shardReady() && Date.now() - wsWaitStart < 30000) {
               await delay(2000);
               states[index].wsStatus = client.ws.status;
+              const s = getShard();
+              states[index].shardStatus = s ? s.status : null;
             }
-            if (client.ws.status !== 0) {
-              throw new Error('gateway READY na (wsStatus ' + client.ws.status + ')');
+            if (!shardReady()) {
+              const s = getShard();
+              throw new Error('gateway shard READY na (shardStatus ' + (s ? s.status : 'null') + ')');
             }
+            states[index].shardStatus = 0;
             // Guild object prottek attempt-e cache theke fresh nao. Age ekbar
             // channels.fetch diye cache kora guild-e shardId na thakle
             // guild.shard undefined hoto, adapter sendPayload shobshomoy false
@@ -505,6 +562,7 @@ TOKENS.forEach((token, index) => {
             console.log(`[ID ${index + 1}] ${client.user.tag} unmuted obosthai VC-te join koreche (DAVE).`);
             markInVC();
           } catch (err) {
+            if (!isCurrent()) return; // account restart hoyeche, purano attempt-er fol batil
             // Connection destroy kori na (uporer root cause) — porer retry
             // eki connection-e rejoin() korbe. Shudhu destroyed hole fele di.
             console.error(`[ID ${index + 1}] VC join error:`, err.message);
@@ -535,6 +593,9 @@ TOKENS.forEach((token, index) => {
       };
 
       client.on('ready', async () => {
+        if (!isCurrent()) return;
+        loginFailCount = 0;
+        shardBadSince = null;
         console.log(`[ID ${index + 1}] ${client.user.tag} লগইন সফল!`);
         states[index].tag = client.user.tag;
         states[index].avatar = client.user.displayAvatarURL({ format: 'png', size: 128 });
@@ -547,16 +608,19 @@ TOKENS.forEach((token, index) => {
       });
 
       client.on('shardDisconnect', () => {
-        console.log(`[ID ${index + 1}] ডিসকানেক্টেড! ৭ সেকেন্ড পর আবার চেষ্টা করা হচ্ছে...`);
-        states[index].status = 'offline';
-        states[index].vcSince = null;
-        destroyVoiceConnection();
-        const relogin = () => client.login(token).catch(() => setTimeout(relogin, 60000));
-        setTimeout(relogin, 7000);
+        if (!isCurrent()) return;
+        console.log(`[ID ${index + 1}] shard disconnect — fresh login diye restart korchi`);
+        // Age eki client-e login() try hoto; manager destroyed thakle seta
+        // kokhonoi reconnect korto na. Ekhon puro client fresh banai.
+        // Login-i na hole (token fail) restart loop kori na.
+        if (client.user) restartAccount('shardDisconnect');
       });
 
-      let rejoinTimer = null;
+      client.on('invalidated', () => {
+        if (isCurrent() && client.user) restartAccount('session invalidated');
+      });
       client.on('voiceStateUpdate', (oldState, newState) => {
+        if (!isCurrent()) return;
         try {
           if (!client.user || newState.id !== client.user.id) return;
           if (newState.channelId === VC_ID) {
@@ -576,7 +640,7 @@ TOKENS.forEach((token, index) => {
           console.log(`[ID ${index + 1}] VC থেকে সরানো হয়েছে — ৩ সেকেন্ড পর আবার জয়েন করছে...`);
           states[index].status = 'online';
           states[index].vcSince = null;
-          rejoinTimer = setTimeout(() => { rejoinTimer = null; connectToVC(); }, 3000);
+          rejoinTimer = setTimeout(() => { rejoinTimer = null; if (isCurrent()) connectToVC(); }, 3000);
         } catch (e) {}
       });
 
@@ -584,11 +648,26 @@ TOKENS.forEach((token, index) => {
       // Age shudhu in-vc status stale hole rejoin hoto — error state-e stuck account
       // keu rejoin try korto na. Ekhon login thaklei (error/online jai hok) VC-te
       // na thakle ar kono join/retry na cholle fresh rejoin schedule hoy.
-      setInterval(() => {
+      healthTimer = setInterval(() => {
+        if (!isCurrent()) return;
         try {
-          if (!client.user || client.ws.status !== 0) return;
+          if (!client.user) return; // login-i hoy nai (token fail) — restart loop na
           states[index].connStatus = voiceConnection ? voiceConnection.state.status : null;
           states[index].wsStatus = client.ws.status;
+          const shard = getShard();
+          states[index].shardStatus = shard ? shard.status : null;
+          // Shard watchdog: login thaka account-er shard tana 90s READY na
+          // thakle library nije reconnect korche na dhore niye account
+          // restart (client destroy + fresh login). Normal reconnect
+          // koyek second-e hoy, tai 90s-e false restart hobe na.
+          if (!shard || shard.status !== 0) {
+            if (!shardBadSince) shardBadSince = Date.now();
+            else if (Date.now() - shardBadSince > 90000) {
+              restartAccount('shardStatus ' + (shard ? shard.status : 'null') + ' tana 90s');
+            }
+            return;
+          }
+          shardBadSince = null;
           // Join attempt 90s-er beshi atke thakle (fetch/handshake hang) jor kore
           // reset — na hole joining mutex-er jonno account chirodin stuck thakto
           if (joining && Date.now() - joinStartedAt > 90000) {
@@ -612,13 +691,22 @@ TOKENS.forEach((token, index) => {
         } catch (e) {}
       }, 30000);
 
-      setTimeout(() => {
+      const doLogin = () => {
+        if (!isCurrent()) return;
         client.login(token).catch(err => {
+          if (!isCurrent()) return;
           console.error(`[ID ${index + 1}] লগইন ব্যর্থ!`);
+          loginFailCount++;
           states[index].status = 'error';
           states[index].error = 'লগইন ব্যর্থ — টোকেন চেক করো';
+          // Transient fail hole fresh client diye koyekbar try; token sotti
+          // kharap hole (ID2) 3 bar-er por theme jabe, loop hobe na.
+          if (loginFailCount <= 3) {
+            setTimeout(() => { if (isCurrent()) restartAccount('login fail retry ' + loginFailCount); }, 30000);
+          }
         });
-      }, index * 10000 + Math.floor(Math.random() * 4000));
+      };
+      setTimeout(doLogin, loginDelayMs != null ? loginDelayMs : index * 10000 + Math.floor(Math.random() * 4000));
     } catch (err) {
       console.error(`[ID ${index + 1}] সেটআপ এরর:`, err.message);
       states[index].status = 'error';
