@@ -284,11 +284,16 @@ TOKENS.forEach((token, index) => {
                 selfDeaf: false,
                 selfVideo: false
               });
-              // joinChannel পুরনো/stuck connection থাকলে সঙ্গে সঙ্গে resolve করে —
-              // আসলেই CONNECTED না হলে in-vc বলা যাবে না (stale status-এর মূল কারণ)
-              if (!connection || connection.status !== 0 || !connection.channel || connection.channel.id !== VC_ID) {
-                throw new Error('ভিসি connection যাচাই হয়নি');
+              // joinChannel reconnecting connection থাকলে সঙ্গে সঙ্গে resolve করে দেয়।
+              // CONNECTED (status 0) হওয়া পর্যন্ত অপেক্ষা — না হলে in-vc বলা যাবে না (stale status-এর কারণ),
+              // আবার connection-টা ভাঙাও যাবে না, ওটা background-এ reconnect হতে থাকে।
+              let verified = false;
+              for (let i = 0; i < 60; i++) {
+                if (connection && connection.status === 0 && connection.channel && connection.channel.id === VC_ID) { verified = true; break; }
+                if (connection && connection.status === 4) break;
+                await delay(500);
               }
+              if (!verified) throw new Error('ভিসি connection যাচাই হয়নি');
               console.log(`[ID ${index + 1}] ${client.user.tag} আনমিউট অবস্থায় ভিসি-তে জয়েন করেছে।`);
               vcFailCount = 0;
               states[index].status = 'in-vc';
