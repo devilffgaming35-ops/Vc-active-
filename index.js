@@ -275,7 +275,9 @@ TOKENS.forEach((token, index) => {
       // --- flap fix: একটাই join attempt, একটাই retry timer, একটাই keep-alive loop ---
       let vcFailCount = 0;
       let joining = null;
+      let pendingRetry = false;
       let retryTimer = null;
+      let retryAt = 0;
       let keepAliveTimer = null;
 
       let voiceConnection = null;
@@ -286,9 +288,24 @@ TOKENS.forEach((token, index) => {
         } catch (e) { return false; }
       };
 
+      // Ekta-i retry timer, kintu age fire hobar timer thakle seta-i thakbe,
+      // pore fire hobar timer thakle age-r ta diye replace hobe (stuck na howar jonno)
       const scheduleRetry = (waitMs) => {
-        if (retryTimer) return;
-        retryTimer = setTimeout(() => { retryTimer = null; connectToVC(); }, waitMs);
+        const at = Date.now() + waitMs;
+        if (retryTimer && retryAt <= at) return;
+        if (retryTimer) clearTimeout(retryTimer);
+        retryAt = at;
+        retryTimer = setTimeout(() => { retryTimer = null; retryAt = 0; connectToVC(); }, waitMs);
+      };
+
+      // Purano/aborted connection fele dao, jate porer join ekdom fresh hoy.
+      // voiceConnection age null kori jate purano connection-er event status na bodlay.
+      const destroyVoiceConnection = () => {
+        const conn = voiceConnection;
+        voiceConnection = null;
+        if (conn && conn.state.status !== VoiceConnectionStatus.Destroyed) {
+          try { conn.destroy(); } catch (e) {}
+        }
       };
 
       // Keep-alive: speaking pulse + ekta Opus silence packet (DAVE encrypt @discordjs/voice nije kore)
@@ -296,8 +313,7 @@ TOKENS.forEach((token, index) => {
         if (keepAliveTimer) return;
         const tick = () => {
           keepAliveTimer = null;
-          if (client.ws.status !== 0) return;
-          if (isActuallyInVC()) {
+          if (client.ws.status === 0 && isActuallyInVC()) {
             try {
               voiceConnection.setSpeaking(true);
               voiceConnection.playOpusPacket(SILENCE_FRAME);
@@ -309,18 +325,29 @@ TOKENS.forEach((token, index) => {
         keepAliveTimer = setTimeout(tick, 20000 + Math.random() * 10000);
       };
 
+      const markInVC = () => {
+        vcFailCount = 0;
+        states[index].status = 'in-vc';
+        if (!states[index].vcSince) states[index].vcSince = new Date().toISOString();
+        states[index].error = null;
+        startKeepAlive();
+      };
+
       const connectToVC = () => {
-        if (joining) return joining;
+        if (joining) {
+          // Join cholakalin retry fire hole timer consume hoye jeto, account stuck thakto.
+          // Ekhon mone rakhi — attempt shesh hole abar retry schedule hobe.
+          pendingRetry = true;
+          return joining;
+        }
         const attempt = (async () => {
           try {
-            if (isActuallyInVC()) return;
+            if (isActuallyInVC()) { markInVC(); return; }
             const channel = await client.channels.fetch(VC_ID);
             if (!channel || !channel.guild) throw new Error('VC channel/guild pawa jay nai');
-            if (voiceConnection && voiceConnection.state.status !== VoiceConnectionStatus.Destroyed) {
-              try { voiceConnection.destroy(); } catch (e) {}
-            }
+            destroyVoiceConnection();
             // group alada na dile 5 account ek guild-e ek connection-e collide korto
-            voiceConnection = joinVoiceChannel({
+            const conn = joinVoiceChannel({
               channelId: VC_ID,
               guildId: channel.guild.id,
               group: 'account-' + (index + 1),
@@ -329,36 +356,46 @@ TOKENS.forEach((token, index) => {
               selfDeaf: false,
               daveEncryption: true
             });
-            voiceConnection.on('error', (err) => {
+            voiceConnection = conn;
+            conn.on('error', (err) => {
               console.error(`[ID ${index + 1}] voice connection error:`, err.message);
             });
-            voiceConnection.on(VoiceConnectionStatus.Disconnected, () => {
+            conn.on(VoiceConnectionStatus.Ready, () => {
+              if (voiceConnection === conn) markInVC();
+            });
+            conn.on(VoiceConnectionStatus.Disconnected, () => {
+              if (voiceConnection !== conn) return; // purano connection-er event ignore
               if (states[index].status === 'in-vc') {
                 states[index].status = 'online';
                 states[index].vcSince = null;
               }
-              scheduleRetry(5000 + index * 2000);
+              scheduleRetry(8000 + index * 2000);
             });
             // Ready mane voice gateway + UDP + DAVE handshake shesh — tokhoni in-vc
-            await entersState(voiceConnection, VoiceConnectionStatus.Ready, 30000);
+            await entersState(conn, VoiceConnectionStatus.Ready, 30000);
             console.log(`[ID ${index + 1}] ${client.user.tag} unmuted obosthai VC-te join koreche (DAVE).`);
-            vcFailCount = 0;
-            states[index].status = 'in-vc';
-            if (!states[index].vcSince) states[index].vcSince = new Date().toISOString();
-            states[index].error = null;
-            startKeepAlive();
+            markInVC();
           } catch (err) {
+            // "The operation was aborted" shoho jekono join error-e purano connection
+            // destroy kore fresh rejoin retry — error state-e stuck thakbe na
             console.error(`[ID ${index + 1}] VC join error:`, err.message);
+            destroyVoiceConnection();
             states[index].status = 'error';
             states[index].vcSince = null;
             states[index].error = err.message;
             vcFailCount++;
             const waitMs = vcFailCount >= 5 ? 60000 : 15000;
-            setTimeout(() => scheduleRetry(waitMs + index * 2000), 0);
+            scheduleRetry(waitMs + index * 2000);
           }
         })();
         joining = attempt;
-        attempt.finally(() => { if (joining === attempt) joining = null; });
+        attempt.finally(() => {
+          if (joining === attempt) joining = null;
+          if (pendingRetry) {
+            pendingRetry = false;
+            if (!isActuallyInVC()) scheduleRetry(5000 + index * 2000);
+          }
+        });
         return attempt;
       };
 
@@ -378,7 +415,9 @@ TOKENS.forEach((token, index) => {
         console.log(`[ID ${index + 1}] ডিসকানেক্টেড! ৭ সেকেন্ড পর আবার চেষ্টা করা হচ্ছে...`);
         states[index].status = 'offline';
         states[index].vcSince = null;
-        setTimeout(() => client.login(token).catch(e => {}), 7000);
+        destroyVoiceConnection();
+        const relogin = () => client.login(token).catch(() => setTimeout(relogin, 60000));
+        setTimeout(relogin, 7000);
       });
 
       let rejoinTimer = null;
@@ -386,10 +425,11 @@ TOKENS.forEach((token, index) => {
         try {
           if (!client.user || newState.id !== client.user.id) return;
           if (newState.channelId === VC_ID) {
-            if (isActuallyInVC() && states[index].status !== 'in-vc') {
-              states[index].status = 'in-vc';
-              states[index].vcSince = new Date().toISOString();
-              states[index].error = null;
+            if (isActuallyInVC()) {
+              if (states[index].status !== 'in-vc') markInVC();
+            } else if (!joining) {
+              // Gateway bolche VC-te ache kintu voice connection Ready na (aborted/stuck)
+              scheduleRetry(10000 + index * 2000);
             }
             return;
           }
@@ -401,24 +441,25 @@ TOKENS.forEach((token, index) => {
         } catch (e) {}
       });
 
-      // health check: status stale হলে ঠিক করা + নীরবে drop হলে rejoin
+      // health check: status stale হলে ঠিক করা + নীরবে drop/error হলে rejoin.
+      // Age shudhu in-vc status stale hole rejoin hoto — error state-e stuck account
+      // keu rejoin try korto na. Ekhon login thaklei (error/online jai hok) VC-te
+      // na thakle ar kono join/retry na cholle fresh rejoin schedule hoy.
       setInterval(() => {
         try {
           if (!client.user || client.ws.status !== 0) return;
           if (isActuallyInVC()) {
-            if (states[index].status !== 'in-vc') {
-              states[index].status = 'in-vc';
-              states[index].vcSince = new Date().toISOString();
-              states[index].error = null;
+            if (states[index].status !== 'in-vc') markInVC();
+          } else if (!joining && !retryTimer) {
+            console.log(`[ID ${index + 1}] VC-te nai (${states[index].status}) — health check theke rejoin korchi`);
+            if (states[index].status === 'in-vc') {
+              states[index].status = 'online';
+              states[index].vcSince = null;
             }
-          } else if (states[index].status === 'in-vc') {
-            console.log(`[ID ${index + 1}] status stale ছিল — ঠিক করে rejoin করছি`);
-            states[index].status = 'online';
-            states[index].vcSince = null;
             scheduleRetry(3000 + index * 2000);
           }
         } catch (e) {}
-      }, 60000);
+      }, 30000);
 
       setTimeout(() => {
         client.login(token).catch(err => {
