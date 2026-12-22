@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "start": "node --expose-gc --max-old-space-size=400 index.js"
+    "start": "node --expose-gc --max-old-space-size=320 index.js"
   },
   "dependencies": {
     "discord.js-selfbot-v13": "^3.7.1",

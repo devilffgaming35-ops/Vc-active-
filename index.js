@@ -1,4 +1,4 @@
-const { Client, RichPresence } = require('discord.js-selfbot-v13');
+const { Client, RichPresence, Options } = require('discord.js-selfbot-v13');
 // Nijer voice glue: login/gateway purano library, voice join official @discordjs/voice
 // (discord.js team-er package, DAVE E2EE support shoho). Kono third-party selfbot fork na.
 const { joinVoiceChannel, entersState, VoiceConnectionStatus } = require('@discordjs/voice');
@@ -55,6 +55,7 @@ app.get('/status', (req, res) => {
     vcId: VC_ID,
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
+    rssMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
     startedAt: new Date(startedAt).toISOString(),
     totalAccounts: TOKENS.length,
     inVc: inVc,
@@ -182,10 +183,10 @@ const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // একটা আইডির এররে পুরো সার্ভার যাতে না মরে (ক্র্যাশ আইসোলেশন)
 process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err && err.message ? err.message : err));
 process.on('uncaughtException', (err) => console.error('Uncaught exception:', err && err.message ? err.message : err));
-// হিপ ওয়াচডগ — আগের ৩০০MB-তে সঙ্গে সঙ্গে exit করায় সব ID একসাথে অফ হয়ে যেত।
-// এখন: ৩৪০MB ছাড়ালে আগে GC চালানো হয়; GC-র পরও টানা ~২ মিনিট ৩৬০MB-এর উপরে থাকলেই ক্লিন রিস্টার্ট।
-const HEAP_GC_MB = 340;
-const HEAP_LIMIT_MB = 360;
+// হিপ ওয়াচডগ: ৩০০MB ছাড়ালে আগে GC; GC-র পরও টানা ~২ মিনিট ৩৪০MB-এর উপরে থাকলে
+// Render-এর 512MB OOM-kill-এর আগেই ক্লিন রিস্টার্ট (cache limit-এর পর এটা ঘন ঘন হওয়ার কথা না)।
+const HEAP_GC_MB = 300;
+const HEAP_LIMIT_MB = 340;
 let heapOverChecks = 0;
 setInterval(() => {
   let heapMB = process.memoryUsage().heapUsed / 1024 / 1024;
@@ -233,9 +234,36 @@ TOKENS.forEach((token, index) => {
         checkUpdate: false,
         syncStatus: false,
         patchVoice: true,
-        messageCacheMaxSize: 0,
-        messageCacheLifetime: 0,
-        messageSweepInterval: 0,
+        // RAM fix: default cache unlimited chilo (member/presence/user) — 5 client-e
+        // boro guild-er update jome heap 512MB cross korto. Bot-er egula lage na.
+        makeCache: Options.cacheWithLimits({
+          ...Options.defaultMakeCacheSettings,
+          MessageManager: 0,
+          PresenceManager: 0,
+          ReactionManager: 0,
+          ReactionUserManager: 0,
+          GuildEmojiManager: 0,
+          GuildStickerManager: 0,
+          ThreadMemberManager: 0,
+          GuildScheduledEventManager: 0,
+          StageInstanceManager: 0,
+          GuildBanManager: 0,
+          GuildInviteManager: 0,
+          ApplicationCommandManager: 0,
+          AutoModerationRuleManager: 0,
+          GuildMemberManager: {
+            maxSize: 50,
+            keepOverLimit: (member) => member.id === (client.user && client.user.id)
+          },
+          UserManager: {
+            maxSize: 50,
+            keepOverLimit: (user) => user.id === (client.user && client.user.id)
+          },
+          VoiceStateManager: {
+            maxSize: 100,
+            keepOverLimit: (state) => state.id === (client.user && client.user.id)
+          }
+        }),
         ws: { properties: { os: 'Windows', browser: 'Discord Client', release_channel: 'stable' } }
       });
 
