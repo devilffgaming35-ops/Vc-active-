@@ -44,7 +44,10 @@ const states = TOKENS.map((_, i) => ({
   lastAttemptAt: null, // debug: shesh join try-er somoy
   connStatus: null,  // debug: voice connection-er state (signalling/connecting/ready/disconnected)
   wsStatus: null,    // debug: gateway shard status (0=READY)
-  shardStatus: null  // debug: adapter je shard diye payload pathay tar status
+  shardStatus: null, // debug: adapter je shard diye payload pathay tar status
+  lastServerPacketAt: null, // debug: shesh VOICE_SERVER_UPDATE (endpoint shoho) ashar somoy
+  lastStatePacketAt: null,  // debug: shesh VOICE_STATE_UPDATE (channel shoho) ashar somoy
+  restarts: 0        // debug: fresh-login restart koybar hoyeche
 }));
 
 
@@ -273,6 +276,10 @@ TOKENS.forEach((token, index) => {
   // account-ke disturb kore na (prottekta alada closure).
   let generation = 0;
   let loginFailCount = 0;
+  // Restart cooldown generation-er baire thake, na hole fresh client
+  // abar fail kore sathe sathe restart loop-e porto.
+  let lastRestartAt = 0;
+  let restartCount = 0;
   const startClient = async (loginDelayMs) => {
     generation++;
     const myGen = generation;
@@ -310,7 +317,9 @@ TOKENS.forEach((token, index) => {
             keepOverLimit: (user) => user.id === (client.user && client.user.id)
           },
           VoiceStateManager: {
-            maxSize: 100,
+            // Adapter routing cache-er upor nirbhor kore na (packet direct
+            // jay), tobu boro guild-e nijer state jeno evict na hoy.
+            maxSize: 200,
             keepOverLimit: (state) => state.id === (client.user && client.user.id)
           }
         }),
@@ -335,6 +344,8 @@ TOKENS.forEach((token, index) => {
       let restarting = false;
 
       let voiceConnection = null;
+      // Per-connection adapter context: wrapper packet track kore (niche dekho)
+      let voiceCtx = null;
 
       // Asol gateway shard (manager status na — shard morleo manager
       // status READY/0 theke jay, tai wsStatus diye bojha jay na).
@@ -368,6 +379,7 @@ TOKENS.forEach((token, index) => {
       const destroyVoiceConnection = () => {
         const conn = voiceConnection;
         voiceConnection = null;
+        voiceCtx = null;
         if (conn && conn.state.status !== VoiceConnectionStatus.Destroyed) {
           try { conn.destroy(); } catch (e) {}
         }
@@ -382,8 +394,11 @@ TOKENS.forEach((token, index) => {
       const restartAccount = (reason) => {
         if (!isCurrent() || restarting) return;
         restarting = true;
+        lastRestartAt = Date.now();
+        restartCount++;
+        states[index].restarts = restartCount;
         generation++; // purano client-er shob timer/event ekhon stale
-        console.log(`[ID ${index + 1}] gateway shard atke ache (${reason}) — client destroy kore fresh login korchi`);
+        console.log(`[ID ${index + 1}] account atke ache (${reason}) — client destroy kore fresh login korchi`);
         if (retryTimer) clearTimeout(retryTimer);
         if (keepAliveTimer) clearTimeout(keepAliveTimer);
         if (rejoinTimer) clearTimeout(rejoinTimer);
@@ -479,17 +494,38 @@ TOKENS.forEach((token, index) => {
             }
             let conn = voiceConnection;
             if (conn && conn.state.status !== VoiceConnectionStatus.Destroyed) {
-              // ROOT CAUSE FIX: age prottek fail-e destroy() kore notun connection
-              // banano hoto. destroy() channel-null payload pathay; porer join-er
-              // por sei disconnect-er endpoint-null VOICE_SERVER_UPDATE notun
-              // connection-e eshe setake Disconnected kore dito, entersState 30s
-              // timeout-e "The operation was aborted" — prottek retry eki cycle.
-              // Ekhon eki connection rejoin() kore reuse kori, destroy kori na.
+              // ROOT CAUSE (signalling-e chirodin atke, ID1/ID5 attempts 28/11):
+              // gateway-te account already VC-te thakle duplicate join payload-e
+              // Discord notun VOICE_SERVER_UPDATE pathay na. Tai shudhu rejoin()
+              // korle connection signalling-ei theke jay, entersState timeout-e
+              // "operation aborted", prottek retry eki cycle. ID3/ID4 prothom
+              // try-te packet peye gechilo bole dhuke jeto.
+              // Fix: retry-r age channel-null diye gateway voice state clear
+              // kori, null packet gula wrapper kheye fele (niche), tarpor
+              // rejoin — tokhon Discord fresh state+server packet pathate baddho.
+              if (voiceCtx) { voiceCtx.serverPacket = null; voiceCtx.statePacket = null; }
+              // Adapter registration verify: map theke sore gele packet
+              // routing bondho hoye signalling-e atke thakto.
+              if (voiceCtx && client.voice.adapters.get(guildCache.id) !== voiceCtx.wrapper) {
+                client.voice.adapters.set(guildCache.id, voiceCtx.wrapper);
+              }
+              if (vcFailCount > 0 && conn.state.adapter) {
+                try {
+                  conn.state.adapter.sendPayload({
+                    op: 4,
+                    d: { guild_id: guildCache.id, channel_id: null, self_mute: false, self_deaf: false }
+                  });
+                } catch (e) {}
+                await delay(3000); // null state/server packet eshe clear hok
+                if (!isCurrent()) return;
+                if (voiceCtx) { voiceCtx.serverPacket = null; voiceCtx.statePacket = null; }
+              }
               const rejoined = conn.rejoin({ channelId: VC_ID, selfMute: false, selfDeaf: false });
               if (!rejoined) {
                 // Adapter unavailable — purano connection fele (channel-null
                 // payload na pathiye) porer attempt-e fresh adapter banabo
                 voiceConnection = null;
+                voiceCtx = null;
                 try { conn.destroy(false); } catch (e) {}
                 throw new Error('voice adapter unavailable (shard ready na), fresh try hobe');
               }
@@ -500,7 +536,40 @@ TOKENS.forEach((token, index) => {
                 guildId: guildCache.id,
                 group: 'account-' + (index + 1),
                 adapterCreator: (methods) => {
-                  client.voice.adapters.set(guildCache.id, methods);
+                  // Adapter wrapper — duto library fank bondho kore:
+                  // 1) Packet order race: @discordjs/voice-e addServerPacket
+                  //    configureNetworking() dake, kintu addStatePacket dake na.
+                  //    VOICE_SERVER_UPDATE age, VOICE_STATE_UPDATE pore ashle
+                  //    prothom configure no-op hoy, pore ar trigger hoy na —
+                  //    connection signalling-e chirodin atke thake. Tai state
+                  //    packet pore ashle server packet abar deliver kori.
+                  // 2) Null packet poison: nijer channel-null reset/destroy-er
+                  //    endpoint-null server packet notun attempt-ke Disconnected
+                  //    kore dito. Null endpoint/channel packet wrapper kheye
+                  //    fele; lifecycle amrai manage kori (health check/retry).
+                  const ctx = { conn: null, methods, wrapper: null, serverPacket: null, statePacket: null };
+                  const wrapper = {
+                    onVoiceServerUpdate: (packet) => {
+                      if (!packet || !packet.endpoint) { ctx.serverPacket = null; return; }
+                      states[index].lastServerPacketAt = new Date().toISOString();
+                      ctx.serverPacket = packet;
+                      methods.onVoiceServerUpdate(packet);
+                    },
+                    onVoiceStateUpdate: (packet) => {
+                      if (!packet || !packet.channel_id) { ctx.statePacket = null; return; }
+                      states[index].lastStatePacketAt = new Date().toISOString();
+                      ctx.statePacket = packet;
+                      methods.onVoiceStateUpdate(packet);
+                      if (ctx.serverPacket && ctx.conn &&
+                          ctx.conn.state.status === VoiceConnectionStatus.Signalling) {
+                        methods.onVoiceServerUpdate(ctx.serverPacket);
+                      }
+                    },
+                    destroy: () => { try { methods.destroy(); } catch (e) {} }
+                  };
+                  ctx.wrapper = wrapper;
+                  voiceCtx = ctx;
+                  client.voice.adapters.set(guildCache.id, wrapper);
                   return {
                     sendPayload: (data) => {
                       // Shard dynamically resolve: guild.shard na thakle
@@ -516,7 +585,7 @@ TOKENS.forEach((token, index) => {
                       return true;
                     },
                     destroy: () => {
-                      if (client.voice.adapters.get(guildCache.id) === methods) {
+                      if (client.voice.adapters.get(guildCache.id) === wrapper) {
                         client.voice.adapters.delete(guildCache.id);
                       }
                     }
@@ -527,6 +596,14 @@ TOKENS.forEach((token, index) => {
                 daveEncryption: true
               });
               voiceConnection = conn;
+              if (voiceCtx) {
+                voiceCtx.conn = conn;
+                // Packet jodi conn assign howar agei eshe thake (race), ekhon trigger
+                if (voiceCtx.serverPacket && voiceCtx.statePacket &&
+                    conn.state.status === VoiceConnectionStatus.Signalling) {
+                  try { voiceCtx.methods.onVoiceServerUpdate(voiceCtx.serverPacket); } catch (e) {}
+                }
+              }
               // Amra audio shuni na — receiver off. Na hole VC-te keu kotha/music
               // bajale proti UDP packet-e (50/s/speaker x 4 account) speaking timer
               // churn hoto, native/RSS memory fulto.
@@ -568,6 +645,7 @@ TOKENS.forEach((token, index) => {
             console.error(`[ID ${index + 1}] VC join error:`, err.message);
             if (voiceConnection && voiceConnection.state.status === VoiceConnectionStatus.Destroyed) {
               voiceConnection = null;
+              voiceCtx = null;
             }
             states[index].status = 'error';
             states[index].vcSince = null;
@@ -575,6 +653,16 @@ TOKENS.forEach((token, index) => {
             states[index].connStatus = voiceConnection ? voiceConnection.state.status : null;
           states[index].wsStatus = client.ws.status;
             vcFailCount++;
+            // Escalation: channel-null reset shoho 4 bar fail mane ei
+            // client/adapter/session diye hobe na (ghost voice session,
+            // hariye jawa adapter, atke thaka signalling). Infinite rejoin
+            // loop-er bodle shudhu ei account fresh login — shard-dead
+            // restart-er motoi, onno account disturb hobe na. Cooldown
+            // 4 minute, na hole restart loop hoto.
+            if (vcFailCount >= 4 && Date.now() - lastRestartAt > 240000) {
+              restartAccount('voice join tana ' + vcFailCount + ' bar fail: ' + err.message);
+              return;
+            }
             // Beshi fail hole lomba backoff: prottek attempt-e notun
             // Networking/DAVE native instance hoy, ghono retry RSS fulay
             const waitMs = vcFailCount >= 10 ? 120000 : vcFailCount >= 5 ? 45000 : 15000;
