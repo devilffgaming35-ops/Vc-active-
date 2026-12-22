@@ -42,7 +42,8 @@ const states = TOKENS.map((_, i) => ({
   vcSince: null,
   attempts: 0,       // debug: koybar join try hoyeche
   lastAttemptAt: null, // debug: shesh join try-er somoy
-  connStatus: null   // debug: voice connection-er state (signalling/connecting/ready/disconnected)
+  connStatus: null,  // debug: voice connection-er state (signalling/connecting/ready/disconnected)
+  wsStatus: null     // debug: gateway shard status (0=READY)
 }));
 
 
@@ -190,7 +191,9 @@ process.on('uncaughtException', (err) => console.error('Uncaught exception:', er
 // Render-এর 512MB OOM-kill-এর আগেই ক্লিন রিস্টার্ট (cache limit-এর পর এটা ঘন ঘন হওয়ার কথা না)।
 const HEAP_GC_MB = 300;
 const HEAP_LIMIT_MB = 340;
+const RSS_LIMIT_MB = 440; // native (DAVE) memory heap-e dekha jay na, RSS diye dhori
 let heapOverChecks = 0;
+let rssOverChecks = 0;
 setInterval(() => {
   let heapMB = process.memoryUsage().heapUsed / 1024 / 1024;
   if (heapMB > HEAP_GC_MB && typeof global.gc === 'function') {
@@ -207,7 +210,28 @@ setInterval(() => {
   } else {
     heapOverChecks = 0;
   }
+  const rssMB = process.memoryUsage().rss / 1024 / 1024;
+  if (rssMB > RSS_LIMIT_MB) {
+    rssOverChecks++;
+    console.log(`RSS ${Math.round(rssMB)}MB (tana ${rssOverChecks} bar simar upore)`);
+    if (rssOverChecks >= 4) {
+      console.log('RSS tana simar upore — OOM erate clean restart nicchi...');
+      process.exit(0);
+    }
+  } else {
+    rssOverChecks = 0;
+  }
 }, 30000);
+
+// Global sequential join queue: ek somoye matro ekta account VC join try korbe.
+// 4 account ek guild-e ekshathe join korle gateway voice state conflict-e
+// kichu ID bar bar disconnected (reason 1) hocchilo, baki gula dhuke jeto.
+let joinQueue = Promise.resolve();
+const enqueueJoin = (fn) => {
+  const run = joinQueue.then(fn, fn);
+  joinQueue = run.catch(() => {});
+  return run;
+};
 
 // Custom Rich Presence set করার ফাংশন — ব্যর্থ হলেও VC-র কাজ থামবে না
 const applyRichPresence = (client, index) => {
@@ -339,7 +363,8 @@ TOKENS.forEach((token, index) => {
       let guildCache = null;
       let joinStartedAt = 0;
 
-      const connectToVC = () => {
+      const connectToVC = () => enqueueJoin(() => connectToVCInner());
+      const connectToVCInner = () => {
         if (joining) {
           // Join cholakalin retry fire hole timer consume hoye jeto, account stuck thakto.
           // Ekhon mone rakhi — attempt shesh hole abar retry schedule hobe.
@@ -352,6 +377,17 @@ TOKENS.forEach((token, index) => {
             if (isActuallyInVC()) { markInVC(); return; }
             states[index].attempts++;
             states[index].lastAttemptAt = new Date().toISOString();
+            // reason 1 = AdapterUnavailable: shard READY (0) na thakle
+            // sendPayload false dey. Join-er age gateway READY howa porjonto opekkha.
+            states[index].wsStatus = client.ws.status;
+            const wsWaitStart = Date.now();
+            while (client.ws.status !== 0 && Date.now() - wsWaitStart < 60000) {
+              await delay(2000);
+              states[index].wsStatus = client.ws.status;
+            }
+            if (client.ws.status !== 0) {
+              throw new Error('gateway READY na (wsStatus ' + client.ws.status + ')');
+            }
             if (!guildCache) {
               // fetch hang hole joining atke thakto — 15s timeout
               const channel = await Promise.race([
@@ -369,14 +405,37 @@ TOKENS.forEach((token, index) => {
               // connection-e eshe setake Disconnected kore dito, entersState 30s
               // timeout-e "The operation was aborted" — prottek retry eki cycle.
               // Ekhon eki connection rejoin() kore reuse kori, destroy kori na.
-              conn.rejoin({ channelId: VC_ID, selfMute: false, selfDeaf: false });
+              const rejoined = conn.rejoin({ channelId: VC_ID, selfMute: false, selfDeaf: false });
+              if (!rejoined) {
+                // Adapter unavailable — purano connection fele (channel-null
+                // payload na pathiye) porer attempt-e fresh adapter banabo
+                voiceConnection = null;
+                try { conn.destroy(false); } catch (e) {}
+                throw new Error('voice adapter unavailable (shard ready na), fresh try hobe');
+              }
             } else {
               // group alada na dile 5 account ek guild-e ek connection-e collide korto
               conn = joinVoiceChannel({
                 channelId: VC_ID,
                 guildId: guildCache.id,
                 group: 'account-' + (index + 1),
-                adapterCreator: guildCache.voiceAdapterCreator,
+                adapterCreator: (methods) => {
+                  client.voice.adapters.set(guildCache.id, methods);
+                  return {
+                    sendPayload: (data) => {
+                      const shard = guildCache.shard;
+                      states[index].wsStatus = shard ? shard.status : null;
+                      if (!shard || shard.status !== 0) return false;
+                      shard.send(data);
+                      return true;
+                    },
+                    destroy: () => {
+                      if (client.voice.adapters.get(guildCache.id) === methods) {
+                        client.voice.adapters.delete(guildCache.id);
+                      }
+                    }
+                  };
+                },
                 selfMute: false,
                 selfDeaf: false,
                 daveEncryption: true
@@ -423,6 +482,7 @@ TOKENS.forEach((token, index) => {
             states[index].vcSince = null;
             states[index].error = err.message;
             states[index].connStatus = voiceConnection ? voiceConnection.state.status : null;
+          states[index].wsStatus = client.ws.status;
             vcFailCount++;
             const waitMs = vcFailCount >= 5 ? 45000 : 15000;
             scheduleRetry(waitMs + index * 2000 + Math.floor(Math.random() * 5000));
@@ -493,6 +553,7 @@ TOKENS.forEach((token, index) => {
         try {
           if (!client.user || client.ws.status !== 0) return;
           states[index].connStatus = voiceConnection ? voiceConnection.state.status : null;
+          states[index].wsStatus = client.ws.status;
           // Join attempt 90s-er beshi atke thakle (fetch/handshake hang) jor kore
           // reset — na hole joining mutex-er jonno account chirodin stuck thakto
           if (joining && Date.now() - joinStartedAt > 90000) {
@@ -522,7 +583,7 @@ TOKENS.forEach((token, index) => {
           states[index].status = 'error';
           states[index].error = 'লগইন ব্যর্থ — টোকেন চেক করো';
         });
-      }, index * 6000 + Math.floor(Math.random() * 4000));
+      }, index * 10000 + Math.floor(Math.random() * 4000));
     } catch (err) {
       console.error(`[ID ${index + 1}] সেটআপ এরর:`, err.message);
       states[index].status = 'error';
