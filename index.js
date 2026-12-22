@@ -39,7 +39,10 @@ const states = TOKENS.map((_, i) => ({
   status: 'starting', // starting | online | in-vc | error | offline
   error: null,
   loginAt: null,
-  vcSince: null
+  vcSince: null,
+  attempts: 0,       // debug: koybar join try hoyeche
+  lastAttemptAt: null, // debug: shesh join try-er somoy
+  connStatus: null   // debug: voice connection-er state (signalling/connecting/ready/disconnected)
 }));
 
 
@@ -333,6 +336,9 @@ TOKENS.forEach((token, index) => {
         startKeepAlive();
       };
 
+      let guildCache = null;
+      let joinStartedAt = 0;
+
       const connectToVC = () => {
         if (joining) {
           // Join cholakalin retry fire hole timer consume hoye jeto, account stuck thakto.
@@ -340,52 +346,86 @@ TOKENS.forEach((token, index) => {
           pendingRetry = true;
           return joining;
         }
+        joinStartedAt = Date.now();
         const attempt = (async () => {
           try {
             if (isActuallyInVC()) { markInVC(); return; }
-            const channel = await client.channels.fetch(VC_ID);
-            if (!channel || !channel.guild) throw new Error('VC channel/guild pawa jay nai');
-            destroyVoiceConnection();
-            // group alada na dile 5 account ek guild-e ek connection-e collide korto
-            const conn = joinVoiceChannel({
-              channelId: VC_ID,
-              guildId: channel.guild.id,
-              group: 'account-' + (index + 1),
-              adapterCreator: channel.guild.voiceAdapterCreator,
-              selfMute: false,
-              selfDeaf: false,
-              daveEncryption: true
-            });
-            voiceConnection = conn;
-            conn.on('error', (err) => {
-              console.error(`[ID ${index + 1}] voice connection error:`, err.message);
-            });
-            conn.on(VoiceConnectionStatus.Ready, () => {
-              if (voiceConnection === conn) markInVC();
-            });
-            conn.on(VoiceConnectionStatus.Disconnected, () => {
-              if (voiceConnection !== conn) return; // purano connection-er event ignore
-              if (states[index].status === 'in-vc') {
-                states[index].status = 'online';
-                states[index].vcSince = null;
-              }
-              scheduleRetry(8000 + index * 2000);
-            });
-            // Ready mane voice gateway + UDP + DAVE handshake shesh — tokhoni in-vc
-            await entersState(conn, VoiceConnectionStatus.Ready, 30000);
+            states[index].attempts++;
+            states[index].lastAttemptAt = new Date().toISOString();
+            if (!guildCache) {
+              // fetch hang hole joining atke thakto — 15s timeout
+              const channel = await Promise.race([
+                client.channels.fetch(VC_ID),
+                delay(15000).then(() => { throw new Error('channel fetch timeout'); })
+              ]);
+              if (!channel || !channel.guild) throw new Error('VC channel/guild pawa jay nai');
+              guildCache = channel.guild;
+            }
+            let conn = voiceConnection;
+            if (conn && conn.state.status !== VoiceConnectionStatus.Destroyed) {
+              // ROOT CAUSE FIX: age prottek fail-e destroy() kore notun connection
+              // banano hoto. destroy() channel-null payload pathay; porer join-er
+              // por sei disconnect-er endpoint-null VOICE_SERVER_UPDATE notun
+              // connection-e eshe setake Disconnected kore dito, entersState 30s
+              // timeout-e "The operation was aborted" — prottek retry eki cycle.
+              // Ekhon eki connection rejoin() kore reuse kori, destroy kori na.
+              conn.rejoin({ channelId: VC_ID, selfMute: false, selfDeaf: false });
+            } else {
+              // group alada na dile 5 account ek guild-e ek connection-e collide korto
+              conn = joinVoiceChannel({
+                channelId: VC_ID,
+                guildId: guildCache.id,
+                group: 'account-' + (index + 1),
+                adapterCreator: guildCache.voiceAdapterCreator,
+                selfMute: false,
+                selfDeaf: false,
+                daveEncryption: true
+              });
+              voiceConnection = conn;
+              conn.on('error', (err) => {
+                console.error(`[ID ${index + 1}] voice connection error:`, err.message);
+              });
+              conn.on('stateChange', (oldState, newState) => {
+                if (voiceConnection === conn) states[index].connStatus = newState.status;
+              });
+              conn.on(VoiceConnectionStatus.Ready, () => {
+                if (voiceConnection === conn) markInVC();
+              });
+              conn.on(VoiceConnectionStatus.Disconnected, () => {
+                if (voiceConnection !== conn) return; // purano connection-er event ignore
+                if (states[index].status === 'in-vc') {
+                  states[index].status = 'online';
+                  states[index].vcSince = null;
+                  scheduleRetry(8000 + index * 2000);
+                }
+                // join cholakalin disconnect hole niche race-e attempt fail hobe,
+                // sekhan thekei retry schedule hobe — double timer na
+              });
+            }
+            states[index].connStatus = conn.state.status;
+            // Ready mane voice gateway + UDP + DAVE handshake shesh — tokhoni in-vc.
+            // Disconnected hole 45s opekkha na kore sathe sathe fail (fail-fast).
+            await Promise.race([
+              entersState(conn, VoiceConnectionStatus.Ready, 45000),
+              entersState(conn, VoiceConnectionStatus.Disconnected, 45000)
+                .then(() => { throw new Error('voice disconnected during join (reason ' + (conn.state.reason ?? '?') + ')'); })
+            ]);
             console.log(`[ID ${index + 1}] ${client.user.tag} unmuted obosthai VC-te join koreche (DAVE).`);
             markInVC();
           } catch (err) {
-            // "The operation was aborted" shoho jekono join error-e purano connection
-            // destroy kore fresh rejoin retry — error state-e stuck thakbe na
+            // Connection destroy kori na (uporer root cause) — porer retry
+            // eki connection-e rejoin() korbe. Shudhu destroyed hole fele di.
             console.error(`[ID ${index + 1}] VC join error:`, err.message);
-            destroyVoiceConnection();
+            if (voiceConnection && voiceConnection.state.status === VoiceConnectionStatus.Destroyed) {
+              voiceConnection = null;
+            }
             states[index].status = 'error';
             states[index].vcSince = null;
             states[index].error = err.message;
+            states[index].connStatus = voiceConnection ? voiceConnection.state.status : null;
             vcFailCount++;
-            const waitMs = vcFailCount >= 5 ? 60000 : 15000;
-            scheduleRetry(waitMs + index * 2000);
+            const waitMs = vcFailCount >= 5 ? 45000 : 15000;
+            scheduleRetry(waitMs + index * 2000 + Math.floor(Math.random() * 5000));
           }
         })();
         joining = attempt;
@@ -433,6 +473,10 @@ TOKENS.forEach((token, index) => {
             }
             return;
           }
+          // Shudhu sotti VC-te thaka obosthai sorano holei ekhan theke rejoin.
+          // Error/online obosthai channel-null event amader nijer disconnect/
+          // fail-er fol — retry timer-i seta handle kore, extra attempt na.
+          if (states[index].status !== 'in-vc') return;
           if (rejoinTimer) return;
           console.log(`[ID ${index + 1}] VC থেকে সরানো হয়েছে — ৩ সেকেন্ড পর আবার জয়েন করছে...`);
           states[index].status = 'online';
@@ -448,6 +492,17 @@ TOKENS.forEach((token, index) => {
       setInterval(() => {
         try {
           if (!client.user || client.ws.status !== 0) return;
+          states[index].connStatus = voiceConnection ? voiceConnection.state.status : null;
+          // Join attempt 90s-er beshi atke thakle (fetch/handshake hang) jor kore
+          // reset — na hole joining mutex-er jonno account chirodin stuck thakto
+          if (joining && Date.now() - joinStartedAt > 90000) {
+            console.log(`[ID ${index + 1}] join attempt atke chilo — reset kore fresh try`);
+            joining = null;
+            pendingRetry = false;
+            destroyVoiceConnection();
+            scheduleRetry(5000 + index * 2000);
+            return;
+          }
           if (isActuallyInVC()) {
             if (states[index].status !== 'in-vc') markInVC();
           } else if (!joining && !retryTimer) {
