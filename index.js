@@ -59,6 +59,8 @@ app.get('/status', (req, res) => {
     vcId: VC_ID,
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
     heapMB: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
+    heapTotalMB: Math.round(process.memoryUsage().heapTotal / 1024 / 1024),
+    externalMB: Math.round(process.memoryUsage().external / 1024 / 1024),
     rssMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
     startedAt: new Date(startedAt).toISOString(),
     totalAccounts: TOKENS.length,
@@ -189,39 +191,49 @@ process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', 
 process.on('uncaughtException', (err) => console.error('Uncaught exception:', err && err.message ? err.message : err));
 // হিপ ওয়াচডগ: ৩০০MB ছাড়ালে আগে GC; GC-র পরও টানা ~২ মিনিট ৩৪০MB-এর উপরে থাকলে
 // Render-এর 512MB OOM-kill-এর আগেই ক্লিন রিস্টার্ট (cache limit-এর পর এটা ঘন ঘন হওয়ার কথা না)।
-const HEAP_GC_MB = 300;
-const HEAP_LIMIT_MB = 340;
-const RSS_LIMIT_MB = 440; // native (DAVE) memory heap-e dekha jay na, RSS diye dhori
+const HEAP_GC_MB = 150;
+const HEAP_LIMIT_MB = 210;
+const RSS_GC_MB = 320;
+const RSS_LIMIT_MB = 420; // native memory heap-e dekha jay na, RSS diye dhori.
 let heapOverChecks = 0;
 let rssOverChecks = 0;
+let watchdogTicks = 0;
 setInterval(() => {
-  let heapMB = process.memoryUsage().heapUsed / 1024 / 1024;
-  if (heapMB > HEAP_GC_MB && typeof global.gc === 'function') {
+  watchdogTicks++;
+  let mem = process.memoryUsage();
+  let heapMB = mem.heapUsed / 1024 / 1024;
+  let rssMB = mem.rss / 1024 / 1024;
+  // Proti 60s-e ekbar GC: gateway event churn-e heapTotal/RSS fule thake,
+  // GC na hole V8 page ferot dey na, RSS aste aste 512 cross kore.
+  if (typeof global.gc === 'function' &&
+      (watchdogTicks % 4 === 0 || heapMB > HEAP_GC_MB || rssMB > RSS_GC_MB)) {
     try { global.gc(); } catch (e) {}
-    heapMB = process.memoryUsage().heapUsed / 1024 / 1024;
+    mem = process.memoryUsage();
+    heapMB = mem.heapUsed / 1024 / 1024;
+    rssMB = mem.rss / 1024 / 1024;
   }
   if (heapMB > HEAP_LIMIT_MB) {
     heapOverChecks++;
     console.log(`Heap ${Math.round(heapMB)}MB (টানা ${heapOverChecks} বার সীমার উপরে)`);
-    if (heapOverChecks >= 4) {
+    if (heapOverChecks >= 8) {
       console.log('Heap টানা সীমার উপরে — OOM এড়াতে ক্লিন রিস্টার্ট নিচ্ছি...');
       process.exit(0);
     }
   } else {
     heapOverChecks = 0;
   }
-  const rssMB = process.memoryUsage().rss / 1024 / 1024;
   if (rssMB > RSS_LIMIT_MB) {
     rssOverChecks++;
     console.log(`RSS ${Math.round(rssMB)}MB (tana ${rssOverChecks} bar simar upore)`);
-    if (rssOverChecks >= 4) {
+    // 2 check = 30s. Age 440MB/2min chilo, growth ~19MB/min-e OOM age hoye jeto.
+    if (rssOverChecks >= 2) {
       console.log('RSS tana simar upore — OOM erate clean restart nicchi...');
       process.exit(0);
     }
   } else {
     rssOverChecks = 0;
   }
-}, 30000);
+}, 15000);
 
 // Global sequential join queue: ek somoye matro ekta account VC join try korbe.
 // 4 account ek guild-e ekshathe join korle gateway voice state conflict-e
@@ -278,6 +290,8 @@ TOKENS.forEach((token, index) => {
           GuildInviteManager: 0,
           ApplicationCommandManager: 0,
           AutoModerationRuleManager: 0,
+          RoleManager: 0,
+          PermissionOverwriteManager: 0,
           GuildMemberManager: {
             maxSize: 50,
             keepOverLimit: (member) => member.id === (client.user && client.user.id)
@@ -347,9 +361,9 @@ TOKENS.forEach((token, index) => {
               setTimeout(() => { try { voiceConnection.setSpeaking(false); } catch (e) {} }, 1000);
             } catch (e) {}
           }
-          keepAliveTimer = setTimeout(tick, 20000 + Math.random() * 10000);
+          keepAliveTimer = setTimeout(tick, 45000 + Math.random() * 15000);
         };
-        keepAliveTimer = setTimeout(tick, 20000 + Math.random() * 10000);
+        keepAliveTimer = setTimeout(tick, 45000 + Math.random() * 15000);
       };
 
       const markInVC = () => {
@@ -441,6 +455,10 @@ TOKENS.forEach((token, index) => {
                 daveEncryption: true
               });
               voiceConnection = conn;
+              // Amra audio shuni na — receiver off. Na hole VC-te keu kotha/music
+              // bajale proti UDP packet-e (50/s/speaker x 4 account) speaking timer
+              // churn hoto, native/RSS memory fulto.
+              try { conn.receiver.onUdpMessage = () => {}; } catch (e) {}
               conn.on('error', (err) => {
                 console.error(`[ID ${index + 1}] voice connection error:`, err.message);
               });
