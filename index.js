@@ -223,284 +223,166 @@ const applyRichPresence = (client, index) => {
 
 // প্রতিটি টোকেনকে এক এক করে রান করানোর ফাংশন
 TOKENS.forEach((token, index) => {
-  const label = `[ID ${index + 1}]`;
-  const state = states[index];
-  // এই ID-গুলো একসাথে ধাক্কা না খায়, তাই প্রতিটির rejoin-এ আলাদা stagger
-  const staggerMs = index * 2500;
-
-  let client;
-  try {
-    client = new Client({
-      checkUpdate: false,
-      syncStatus: false,
-      patchVoice: true, // ভয়েস প্রোটোকল স্ট্যাবল রাখার জন্য
-      messageCacheMaxSize: 0, // র‍্যাম বাঁচাতে মেসেজ ক্যাশ বন্ধ
-      messageCacheLifetime: 0,
-      messageSweepInterval: 0,
-      // 🛡️ Anti-detection: আসল Discord Desktop Client-এর মতো পরিচয়
-      ws: { properties: { os: 'Windows', browser: 'Discord Client', release_channel: 'stable' } }
-    });
-  } catch (err) {
-    console.error(`${label} সেটআপ এরর:`, err.message);
-    state.status = 'error';
-    state.error = err.message;
-    return;
-  }
-
-  // --- প্রতি ID-র জন্য একটাই করে loop/timer (আগে duplicate loop জমে flap হতো) ---
-  let joining = null;       // চলমান join attempt (mutex)
-  let retryTimer = null;    // একটাই rejoin/retry timer
-  let keepAliveTimer = null;
-  let loginTimer = null;
-  let loggingIn = false;
-  let authDead = false;     // টোকেন invalid হলে আর retry নয়
-  let vcFailCount = 0;
-  let loginFailCount = 0;
-  let lastReadyAt = 0;
-
-  const wsReady = () => client.ws && client.ws.status === 0 && !!client.user;
-
-  // আসলেই VC-তে আছে কিনা যাচাই: voice connection CONNECTED (status 0) + ঠিক চ্যানেল +
-  // নিজের voiceState-ও ওই চ্যানেলেই (থাকলে)। শুধু joinChannel resolve হলেই in-vc নয় —
-  // লাইব্রেরি পুরনো/stuck connection থাকলে সঙ্গে সঙ্গে resolve করে দেয়, সেটাই stale status-এর কারণ ছিল।
-  const isActuallyInVC = () => {
+  const startClient = async () => {
     try {
-      const conn = client.voice && client.voice.connection;
-      if (!conn || conn.status !== 0 || !conn.channel || conn.channel.id !== VC_ID) return false;
-      const guild = conn.channel.guild;
-      const vs = guild && client.user ? guild.voiceStates.cache.get(client.user.id) : null;
-      if (vs && vs.channelId !== VC_ID) return false;
-      return true;
-    } catch (e) { return false; }
-  };
+      const client = new Client({
+        checkUpdate: false,
+        syncStatus: false,
+        patchVoice: true,
+        messageCacheMaxSize: 0,
+        messageCacheLifetime: 0,
+        messageSweepInterval: 0,
+        ws: { properties: { os: 'Windows', browser: 'Discord Client', release_channel: 'stable' } }
+      });
 
-  const markInVC = () => {
-    if (state.status !== 'in-vc' || !state.vcSince) state.vcSince = new Date().toISOString();
-    state.status = 'in-vc';
-    state.error = null;
-  };
-  const markNotInVC = (status, error) => {
-    state.status = status;
-    state.vcSince = null;
-    if (error !== undefined) state.error = error;
-  };
+      client.on('error', (err) => {
+        console.error(`[ID ${index + 1}] ক্লায়েন্ট এরর:`, err.message);
+        if (states[index].status !== 'in-vc') { states[index].status = 'error'; states[index].error = err.message; }
+      });
 
-  const stopKeepAlive = () => {
-    if (keepAliveTimer) { clearTimeout(keepAliveTimer); keepAliveTimer = null; }
-  };
-  const startKeepAlive = () => {
-    if (keepAliveTimer) return; // একটাই keep-alive loop
-    const tick = () => {
-      keepAliveTimer = null;
-      if (!isActuallyInVC()) return; // VC-তে না থাকলে loop থেমে যাবে, health check rejoin করবে
-      const conn = client.voice.connection;
-      try {
-        conn.setSpeaking(true);
-        setTimeout(() => { try { conn.setSpeaking(false); } catch (e) {} }, 1000);
-      } catch (e) {}
-      keepAliveTimer = setTimeout(tick, 20000 + Math.random() * 10000);
-    };
-    keepAliveTimer = setTimeout(tick, 20000 + Math.random() * 10000);
-  };
+      // --- flap fix: একটাই join attempt, একটাই retry timer, একটাই keep-alive loop ---
+      let vcFailCount = 0;
+      let joining = null;
+      let retryTimer = null;
+      let keepAliveTimer = null;
 
-  // connection-এর disconnect/error শুনে সঙ্গে সঙ্গে status ঠিক করা + rejoin
-  const hookConnection = (conn) => {
-    if (!conn || conn._vcFixHooked) return;
-    conn._vcFixHooked = true;
-    conn.on('disconnect', () => {
-      stopKeepAlive();
-      if (state.status === 'in-vc') {
-        console.log(`${label} voice connection disconnect হয়েছে — status ঠিক করে rejoin schedule করছি`);
-        markNotInVC('online', null);
-      }
-      scheduleRejoin(4000 + staggerMs);
-    });
-    conn.on('error', (err) => {
-      console.error(`${label} voice connection এরর:`, err && err.message ? err.message : err);
-    });
-  };
+      const isActuallyInVC = () => {
+        try {
+          const conn = client.voice && client.voice.connection;
+          return !!(conn && conn.status === 0 && conn.channel && conn.channel.id === VC_ID);
+        } catch (e) { return false; }
+      };
 
-  const scheduleRejoin = (waitMs) => {
-    if (authDead || retryTimer || joining) return;
-    retryTimer = setTimeout(() => { retryTimer = null; connectToVC(); }, waitMs);
-  };
+      const scheduleRetry = (waitMs) => {
+        if (retryTimer) return;
+        retryTimer = setTimeout(() => { retryTimer = null; connectToVC(); }, waitMs);
+      };
 
-  const waitVerified = async (timeoutMs) => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (isActuallyInVC()) return true;
-      const conn = client.voice && client.voice.connection;
-      if (conn && conn.status === 4) return false; // DISCONNECTED
-      await delay(500);
+      const startKeepAlive = (connection) => {
+        if (keepAliveTimer) return;
+        const tick = () => {
+          keepAliveTimer = null;
+          if (client.ws.status !== 0) return;
+          if (states[index].status !== 'in-vc') return;
+          try {
+            connection.setSpeaking(true);
+            setTimeout(() => { try { connection.setSpeaking(false); } catch (e) {} }, 1000);
+          } catch (e) {}
+          keepAliveTimer = setTimeout(tick, 20000 + Math.random() * 10000);
+        };
+        keepAliveTimer = setTimeout(tick, 20000 + Math.random() * 10000);
+      };
+
+      const connectToVC = () => {
+        if (joining) return joining;
+        const attempt = (async () => {
+          try {
+            const channel = await client.channels.fetch(VC_ID);
+            if (channel) {
+              const connection = await client.voice.joinChannel(channel, {
+                selfMute: false,
+                selfDeaf: false,
+                selfVideo: false
+              });
+              // joinChannel পুরনো/stuck connection থাকলে সঙ্গে সঙ্গে resolve করে —
+              // আসলেই CONNECTED না হলে in-vc বলা যাবে না (stale status-এর মূল কারণ)
+              if (!connection || connection.status !== 0 || !connection.channel || connection.channel.id !== VC_ID) {
+                throw new Error('ভিসি connection যাচাই হয়নি');
+              }
+              console.log(`[ID ${index + 1}] ${client.user.tag} আনমিউট অবস্থায় ভিসি-তে জয়েন করেছে।`);
+              vcFailCount = 0;
+              states[index].status = 'in-vc';
+              if (!states[index].vcSince) states[index].vcSince = new Date().toISOString();
+              states[index].error = null;
+              startKeepAlive(connection);
+            }
+          } catch (err) {
+            console.error(`[ID ${index + 1}] ভিসি জয়েন এরর:`, err.message);
+            states[index].status = 'error';
+            states[index].vcSince = null;
+            states[index].error = err.message;
+            vcFailCount++;
+            const waitMs = vcFailCount >= 5 ? 60000 : 15000;
+            // attempt শেষ হওয়ার পর schedule (joining তখনো set থাকায় সরাসরি ডাকলে আটকে যেত)
+            setTimeout(() => scheduleRetry(waitMs + index * 2000), 0);
+          }
+        })();
+        joining = attempt;
+        attempt.finally(() => { if (joining === attempt) joining = null; });
+        return attempt;
+      };
+
+      client.on('ready', async () => {
+        console.log(`[ID ${index + 1}] ${client.user.tag} লগইন সফল!`);
+        states[index].tag = client.user.tag;
+        states[index].avatar = client.user.displayAvatarURL({ format: 'png', size: 128 });
+        if (!isActuallyInVC()) states[index].status = 'online';
+        states[index].loginAt = new Date().toISOString();
+        states[index].error = null;
+        applyRichPresence(client, index);
+        await delay(3000);
+        await connectToVC();
+      });
+
+      client.on('shardDisconnect', () => {
+        console.log(`[ID ${index + 1}] ডিসকানেক্টেড! ৭ সেকেন্ড পর আবার চেষ্টা করা হচ্ছে...`);
+        states[index].status = 'offline';
+        states[index].vcSince = null;
+        setTimeout(() => client.login(token).catch(e => {}), 7000);
+      });
+
+      let rejoinTimer = null;
+      client.on('voiceStateUpdate', (oldState, newState) => {
+        try {
+          if (!client.user || newState.id !== client.user.id) return;
+          if (newState.channelId === VC_ID) {
+            if (isActuallyInVC() && states[index].status !== 'in-vc') {
+              states[index].status = 'in-vc';
+              states[index].vcSince = new Date().toISOString();
+              states[index].error = null;
+            }
+            return;
+          }
+          if (rejoinTimer) return;
+          console.log(`[ID ${index + 1}] VC থেকে সরানো হয়েছে — ৩ সেকেন্ড পর আবার জয়েন করছে...`);
+          states[index].status = 'online';
+          states[index].vcSince = null;
+          rejoinTimer = setTimeout(() => { rejoinTimer = null; connectToVC(); }, 3000);
+        } catch (e) {}
+      });
+
+      // health check: status stale হলে ঠিক করা + নীরবে drop হলে rejoin
+      setInterval(() => {
+        try {
+          if (!client.user || client.ws.status !== 0) return;
+          if (isActuallyInVC()) {
+            if (states[index].status !== 'in-vc') {
+              states[index].status = 'in-vc';
+              states[index].vcSince = new Date().toISOString();
+              states[index].error = null;
+            }
+          } else if (states[index].status === 'in-vc') {
+            console.log(`[ID ${index + 1}] status stale ছিল — ঠিক করে rejoin করছি`);
+            states[index].status = 'online';
+            states[index].vcSince = null;
+            scheduleRetry(3000 + index * 2000);
+          }
+        } catch (e) {}
+      }, 60000);
+
+      setTimeout(() => {
+        client.login(token).catch(err => {
+          console.error(`[ID ${index + 1}] লগইন ব্যর্থ!`);
+          states[index].status = 'error';
+          states[index].error = 'লগইন ব্যর্থ — টোকেন চেক করো';
+        });
+      }, index * 6000 + Math.floor(Math.random() * 4000));
+    } catch (err) {
+      console.error(`[ID ${index + 1}] সেটআপ এরর:`, err.message);
+      states[index].status = 'error';
+      states[index].error = err.message;
     }
-    return isActuallyInVC();
   };
 
-  const destroyStaleConnection = async () => {
-    const conn = client.voice && client.voice.connection;
-    if (!conn) return;
-    // leave packet পাঠানো যাবে না (disconnect() পাঠায়) — তাতে পরের join-এর সঙ্গে race/rate-limit হতে পারে।
-    // শুধু local cleanup করে fresh join করা হয়।
-    try { if (typeof conn._disconnect === 'function') conn._disconnect(); } catch (e) {}
-    try { client.voice.connection = null; } catch (e) {}
-    await delay(2000);
-  };
-
-  const connectToVC = () => {
-    if (joining) return joining; // concurrent call একটাই attempt-এ মিশে যাবে
-    if (authDead) return Promise.resolve();
-    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
-    const attempt = (async () => {
-      if (!wsReady()) return; // health check পরে আবার চেষ্টা করবে
-      if (isActuallyInVC()) { markInVC(); startKeepAlive(); return; }
-      try {
-        // আগের connection stuck (authenticating/connecting/reconnecting) থাকলে একটু অপেক্ষা,
-        // না হলে সেটা ফেলে fresh join — নইলে লাইব্রেরি ওই stuck connection-ই resolve করে দেয়
-        let conn = client.voice && client.voice.connection;
-        if (conn && conn.channel && conn.channel.id === VC_ID && conn.status !== 0) {
-          hookConnection(conn);
-          if (await waitVerified(15000)) { vcFailCount = 0; markInVC(); startKeepAlive(); return; }
-          console.log(`${label} stuck voice connection ফেলে fresh join করছি`);
-          await destroyStaleConnection();
-        } else if (conn) {
-          await destroyStaleConnection();
-        }
-
-        const channel = await client.channels.fetch(VC_ID);
-        if (!channel) throw new Error('VC চ্যানেল পাওয়া যায়নি');
-
-        conn = await Promise.race([
-          client.voice.joinChannel(channel, {
-            selfMute: false, // আনমিউট (Voice XP-র জন্য)
-            selfDeaf: false, // undeaf (Voice XP-র জন্য)
-            selfVideo: false // ক্যামেরা অফ, র‍্যাম বাঁচাতে
-          }),
-          delay(25000).then(() => { throw new Error('ভিসি জয়েন timeout (25s)'); })
-        ]);
-        hookConnection(conn);
-
-        // join resolve মানেই VC-তে আছে নয় — আসল voice state যাচাই করে তবেই in-vc
-        if (!(await waitVerified(12000))) {
-          await destroyStaleConnection();
-          throw new Error('ভিসি জয়েন যাচাই হয়নি (voice state মেলেনি)');
-        }
-        console.log(`${label} ${client.user.tag} আনমিউট অবস্থায় ভিসি-তে জয়েন করেছে (যাচাইসহ)।`);
-        vcFailCount = 0;
-        markInVC();
-        startKeepAlive();
-      } catch (err) {
-        console.error(`${label} ভিসি জয়েন এরর:`, err.message);
-        stopKeepAlive();
-        markNotInVC('error', err.message);
-        vcFailCount++;
-        // ধীরে ধীরে backoff: 15s → 30s → 60s (সর্বোচ্চ), সঙ্গে jitter + stagger
-        const backoff = Math.min(60000, 15000 * Math.pow(2, vcFailCount - 1));
-        setTimeout(() => scheduleRejoin(backoff + staggerMs + Math.floor(Math.random() * 5000)), 0);
-      }
-    })();
-    joining = attempt;
-    attempt.finally(() => { if (joining === attempt) joining = null; });
-    return attempt;
-  };
-
-  const loginOnce = () => {
-    if (loggingIn || authDead || wsReady()) return;
-    loggingIn = true;
-    client.login(token).then(() => {
-      loggingIn = false;
-      loginFailCount = 0;
-    }).catch((err) => {
-      loggingIn = false;
-      const msg = err && err.message ? err.message : String(err);
-      console.error(`${label} লগইন ব্যর্থ:`, msg);
-      if (/invalid token/i.test(msg)) {
-        // টোকেনই ভুল — বারবার retry করে লাভ নেই, fresh token লাগবে
-        authDead = true;
-        markNotInVC('offline', 'লগইন ব্যর্থ — টোকেন চেক করো');
-        return;
-      }
-      markNotInVC('error', 'লগইন ব্যর্থ — আবার চেষ্টা হবে');
-      loginFailCount++;
-      const wait = Math.min(300000, 30000 * Math.pow(2, loginFailCount - 1)) + staggerMs;
-      if (loginTimer) clearTimeout(loginTimer);
-      loginTimer = setTimeout(() => { loginTimer = null; loginOnce(); }, wait);
-    });
-  };
-
-  client.on('error', (err) => {
-    console.error(`${label} ক্লায়েন্ট এরর:`, err.message);
-    if (!isActuallyInVC()) markNotInVC('error', err.message);
-  });
-
-  client.on('ready', () => {
-    lastReadyAt = Date.now();
-    loginFailCount = 0;
-    console.log(`${label} ${client.user.tag} লগইন সফল!`);
-    state.tag = client.user.tag;
-    state.avatar = client.user.displayAvatarURL({ format: 'png', size: 128 });
-    state.loginAt = new Date().toISOString();
-    if (isActuallyInVC()) { markInVC(); startKeepAlive(); }
-    else markNotInVC('online', null);
-    applyRichPresence(client, index);
-    // ready বারবার fire হলেও scheduleRejoin/connectToVC-র mutex duplicate join আটকাবে
-    scheduleRejoin(3000 + staggerMs);
-  });
-
-  client.on('shardResume', () => { scheduleRejoin(3000 + staggerMs); });
-
-  client.on('shardDisconnect', (event) => {
-    stopKeepAlive();
-    const code = event && event.code;
-    console.log(`${label} shard disconnect (code ${code})`);
-    if (code === 4004) { // authentication failed — টোকেন invalid
-      authDead = true;
-      markNotInVC('offline', 'লগইন ব্যর্থ — টোকেন চেক করো');
-      return;
-    }
-    markNotInVC('offline', null);
-    // নিজে থেকে সঙ্গে সঙ্গে login নয়: লাইব্রেরি নিজেই shard reconnect করে।
-    // আগে manual login overlap হয়ে duplicate ready/join storm হতো।
-    // ৯০ সেকেন্ডেও ready না হলে health check loginOnce চালাবে।
-  });
-
-  // কেউ VC থেকে ডিসকানেক্ট করলে বা অন্য VC-তে মুভ করলে আবার জয়েন করবে
-  client.on('voiceStateUpdate', (oldState, newState) => {
-    try {
-      if (!client.user || newState.id !== client.user.id) return;
-      if (newState.channelId === VC_ID) {
-        if (isActuallyInVC()) { markInVC(); startKeepAlive(); }
-        return;
-      }
-      if (state.status === 'in-vc') console.log(`${label} VC থেকে সরানো হয়েছে — আবার জয়েন schedule করছি`);
-      stopKeepAlive();
-      markNotInVC(wsReady() ? 'online' : 'offline', null);
-      scheduleRejoin(4000 + staggerMs);
-    } catch (e) {}
-  });
-
-  // পর্যায়ক্রমিক health check: status যেন আসল অবস্থাই দেখায়, আর নীরবে drop হলে নিজে থেকে ফিরে আসে
-  const healthCheck = () => {
-    try {
-      if (authDead) return;
-      if (!wsReady()) {
-        if (Date.now() - lastReadyAt > 90000) loginOnce();
-        return;
-      }
-      if (isActuallyInVC()) {
-        if (state.status !== 'in-vc') { markInVC(); }
-        startKeepAlive();
-      } else {
-        if (state.status === 'in-vc') {
-          console.log(`${label} status stale ছিল (in-vc দেখাচ্ছিল, আসলে নেই) — ঠিক করে rejoin করছি`);
-          markNotInVC('online', null);
-          stopKeepAlive();
-        }
-        scheduleRejoin(3000 + staggerMs);
-      }
-    } catch (e) {}
-  };
-  setTimeout(() => { healthCheck(); setInterval(healthCheck, 45000); }, 30000 + index * 7000);
-
-  // আইডিগুলো একসাথে লগইন হয়ে রেট-লিমিটে পড়া এড়াতে গ্যাপ
-  setTimeout(loginOnce, index * 6000 + Math.floor(Math.random() * 4000));
+  startClient();
 });
