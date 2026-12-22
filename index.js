@@ -47,7 +47,8 @@ const states = TOKENS.map((_, i) => ({
   shardStatus: null, // debug: adapter je shard diye payload pathay tar status
   lastServerPacketAt: null, // debug: shesh VOICE_SERVER_UPDATE (endpoint shoho) ashar somoy
   lastStatePacketAt: null,  // debug: shesh VOICE_STATE_UPDATE (channel shoho) ashar somoy
-  restarts: 0        // debug: fresh-login restart koybar hoyeche
+  restarts: 0,       // debug: fresh-login restart koybar hoyeche
+  nextRetryAt: null  // debug: porer join try kobe (slow backoff)
 }));
 
 
@@ -342,6 +343,20 @@ TOKENS.forEach((token, index) => {
       let rejoinTimer = null;
       let shardBadSince = null;
       let restarting = false;
+      // Slow-retry (Discord voice-join throttle): ghono join/leave churn-e
+      // Discord packet pathano bondho kore dey. Tai fail hole minute-er
+      // hishebe opekkha, second-er hishebe na. minRetryAt holo floor —
+      // health check/voiceStateUpdate jeno lomba backoff bypass na kore.
+      let minRetryAt = 0;
+      let lastFailPacketless = false;
+      const retryWaitMs = () => {
+        // Packet na ashle (throttle-er lokkhon) 5-10 minute, onno fail-e 2-10 minute
+        const steps = lastFailPacketless
+          ? [300000, 420000, 600000]
+          : [120000, 180000, 300000, 420000, 600000];
+        const base = steps[Math.min(Math.max(vcFailCount - 1, 0), steps.length - 1)];
+        return base + index * 15000 + Math.floor(Math.random() * 30000);
+      };
 
       let voiceConnection = null;
       // Per-connection adapter context: wrapper packet track kore (niche dekho)
@@ -367,11 +382,13 @@ TOKENS.forEach((token, index) => {
       // Ekta-i retry timer, kintu age fire hobar timer thakle seta-i thakbe,
       // pore fire hobar timer thakle age-r ta diye replace hobe (stuck na howar jonno)
       const scheduleRetry = (waitMs) => {
-        const at = Date.now() + waitMs;
+        const at = Math.max(Date.now() + waitMs, minRetryAt);
+        waitMs = at - Date.now();
+        states[index].nextRetryAt = new Date(at).toISOString();
         if (retryTimer && retryAt <= at) return;
         if (retryTimer) clearTimeout(retryTimer);
         retryAt = at;
-        retryTimer = setTimeout(() => { retryTimer = null; retryAt = 0; if (isCurrent()) connectToVC(); }, waitMs);
+        retryTimer = setTimeout(() => { retryTimer = null; retryAt = 0; states[index].nextRetryAt = null; if (isCurrent()) connectToVC(); }, waitMs);
       };
 
       // Purano/aborted connection fele dao, jate porer join ekdom fresh hoy.
@@ -410,7 +427,7 @@ TOKENS.forEach((token, index) => {
         states[index].connStatus = null;
         states[index].error = 'gateway shard disconnected — fresh login hocche';
         // Stagger: koyekta account ekshathe restart holeo identify ekshathe na pore
-        setTimeout(() => startClient(0), 5000 + index * 4000);
+        setTimeout(() => startClient(0), 30000 + index * 15000);
       };
 
       // Keep-alive: speaking pulse + ekta Opus silence packet (DAVE encrypt @discordjs/voice nije kore)
@@ -433,6 +450,9 @@ TOKENS.forEach((token, index) => {
 
       const markInVC = () => {
         vcFailCount = 0;
+        minRetryAt = 0;
+        lastFailPacketless = false;
+        states[index].nextRetryAt = null;
         states[index].status = 'in-vc';
         if (!states[index].vcSince) states[index].vcSince = new Date().toISOString();
         states[index].error = null;
@@ -509,14 +529,14 @@ TOKENS.forEach((token, index) => {
               if (voiceCtx && client.voice.adapters.get(guildCache.id) !== voiceCtx.wrapper) {
                 client.voice.adapters.set(guildCache.id, voiceCtx.wrapper);
               }
-              if (vcFailCount > 0 && conn.state.adapter) {
+              if (vcFailCount > 0 && vcFailCount % 3 === 0 && conn.state.adapter) { // channel-null reset prottek retry-te na, 3 fail por por ekbar
                 try {
                   conn.state.adapter.sendPayload({
                     op: 4,
                     d: { guild_id: guildCache.id, channel_id: null, self_mute: false, self_deaf: false }
                   });
                 } catch (e) {}
-                await delay(3000); // null state/server packet eshe clear hok
+                await delay(10000); // null state/server packet eshe clear hok
                 if (!isCurrent()) return;
                 if (voiceCtx) { voiceCtx.serverPacket = null; voiceCtx.statePacket = null; }
               }
@@ -622,7 +642,8 @@ TOKENS.forEach((token, index) => {
                 if (states[index].status === 'in-vc') {
                   states[index].status = 'online';
                   states[index].vcSince = null;
-                  scheduleRetry(8000 + index * 2000);
+                  minRetryAt = Date.now() + 60000 + index * 15000;
+                  scheduleRetry(60000 + index * 15000);
                 }
                 // join cholakalin disconnect hole niche race-e attempt fail hobe,
                 // sekhan thekei retry schedule hobe — double timer na
@@ -653,20 +674,29 @@ TOKENS.forEach((token, index) => {
             states[index].connStatus = voiceConnection ? voiceConnection.state.status : null;
           states[index].wsStatus = client.ws.status;
             vcFailCount++;
-            // Escalation: channel-null reset shoho 4 bar fail mane ei
+            // Ei attempt-e kono voice packet esheche kina — na ashle
+            // Discord throttle suspect, backoff aro lomba hobe.
+            const attemptStart = states[index].lastAttemptAt ? new Date(states[index].lastAttemptAt).getTime() : 0;
+            const lastPacket = Math.max(
+              states[index].lastServerPacketAt ? new Date(states[index].lastServerPacketAt).getTime() : 0,
+              states[index].lastStatePacketAt ? new Date(states[index].lastStatePacketAt).getTime() : 0);
+            lastFailPacketless = lastPacket < attemptStart;
+            // Escalation: channel-null reset shoho 6 bar fail mane ei
             // client/adapter/session diye hobe na (ghost voice session,
             // hariye jawa adapter, atke thaka signalling). Infinite rejoin
             // loop-er bodle shudhu ei account fresh login — shard-dead
             // restart-er motoi, onno account disturb hobe na. Cooldown
-            // 4 minute, na hole restart loop hoto.
-            if (vcFailCount >= 4 && Date.now() - lastRestartAt > 240000) {
+            // 20 minute — ghono fresh-login-o throttle bariye dey.
+            if (vcFailCount >= 6 && Date.now() - lastRestartAt > 1200000) {
               restartAccount('voice join tana ' + vcFailCount + ' bar fail: ' + err.message);
               return;
             }
-            // Beshi fail hole lomba backoff: prottek attempt-e notun
-            // Networking/DAVE native instance hoy, ghono retry RSS fulay
-            const waitMs = vcFailCount >= 10 ? 120000 : vcFailCount >= 5 ? 45000 : 15000;
-            scheduleRetry(waitMs + index * 2000 + Math.floor(Math.random() * 5000));
+            // Slow backoff (upore retryWaitMs): packet na ashle 5-10 min,
+            // onno fail-e 2-10 min. Throttle katte somoy lage.
+            const waitMs = retryWaitMs();
+            minRetryAt = Date.now() + waitMs;
+            console.log(`[ID ${index + 1}] porer join try ${Math.round(waitMs / 60000)} minute por (fail ${vcFailCount}, packetless=${lastFailPacketless})`);
+            scheduleRetry(waitMs);
           }
         })();
         joining = attempt;
@@ -674,7 +704,7 @@ TOKENS.forEach((token, index) => {
           if (joining === attempt) joining = null;
           if (pendingRetry) {
             pendingRetry = false;
-            if (!isActuallyInVC()) scheduleRetry(5000 + index * 2000);
+            if (!isActuallyInVC()) scheduleRetry(retryWaitMs());
           }
         });
         return attempt;
@@ -691,7 +721,7 @@ TOKENS.forEach((token, index) => {
         states[index].loginAt = new Date().toISOString();
         states[index].error = null;
         applyRichPresence(client, index);
-        await delay(3000);
+        await delay(10000 + index * 5000);
         await connectToVC();
       });
 
@@ -716,7 +746,7 @@ TOKENS.forEach((token, index) => {
               if (states[index].status !== 'in-vc') markInVC();
             } else if (!joining) {
               // Gateway bolche VC-te ache kintu voice connection Ready na (aborted/stuck)
-              scheduleRetry(10000 + index * 2000);
+              scheduleRetry(vcFailCount > 0 ? retryWaitMs() : 60000 + index * 15000);
             }
             return;
           }
@@ -728,7 +758,7 @@ TOKENS.forEach((token, index) => {
           console.log(`[ID ${index + 1}] VC থেকে সরানো হয়েছে — ৩ সেকেন্ড পর আবার জয়েন করছে...`);
           states[index].status = 'online';
           states[index].vcSince = null;
-          rejoinTimer = setTimeout(() => { rejoinTimer = null; if (isCurrent()) connectToVC(); }, 3000);
+          rejoinTimer = setTimeout(() => { rejoinTimer = null; if (isCurrent()) connectToVC(); }, 60000 + index * 15000);
         } catch (e) {}
       });
 
@@ -763,7 +793,8 @@ TOKENS.forEach((token, index) => {
             joining = null;
             pendingRetry = false;
             destroyVoiceConnection();
-            scheduleRetry(5000 + index * 2000);
+            minRetryAt = Date.now() + retryWaitMs();
+            scheduleRetry(retryWaitMs());
             return;
           }
           if (isActuallyInVC()) {
@@ -774,10 +805,10 @@ TOKENS.forEach((token, index) => {
               states[index].status = 'online';
               states[index].vcSince = null;
             }
-            scheduleRetry(3000 + index * 2000);
+            scheduleRetry(vcFailCount > 0 ? retryWaitMs() : 60000 + index * 15000);
           }
         } catch (e) {}
-      }, 30000);
+      }, 60000);
 
       const doLogin = () => {
         if (!isCurrent()) return;
@@ -790,11 +821,11 @@ TOKENS.forEach((token, index) => {
           // Transient fail hole fresh client diye koyekbar try; token sotti
           // kharap hole (ID2) 3 bar-er por theme jabe, loop hobe na.
           if (loginFailCount <= 3) {
-            setTimeout(() => { if (isCurrent()) restartAccount('login fail retry ' + loginFailCount); }, 30000);
+            setTimeout(() => { if (isCurrent()) restartAccount('login fail retry ' + loginFailCount); }, 300000);
           }
         });
       };
-      setTimeout(doLogin, loginDelayMs != null ? loginDelayMs : index * 10000 + Math.floor(Math.random() * 4000));
+      setTimeout(doLogin, loginDelayMs != null ? loginDelayMs : index * 15000 + Math.floor(Math.random() * 5000));
     } catch (err) {
       console.error(`[ID ${index + 1}] সেটআপ এরর:`, err.message);
       states[index].status = 'error';
