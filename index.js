@@ -43,7 +43,8 @@ const states = TOKENS.map((_, i) => ({
   attempts: 0,       // debug: koybar join try hoyeche
   lastAttemptAt: null, // debug: shesh join try-er somoy
   connStatus: null,  // debug: voice connection-er state (signalling/connecting/ready/disconnected)
-  wsStatus: null     // debug: gateway shard status (0=READY)
+  wsStatus: null,    // debug: gateway shard status (0=READY)
+  shardStatus: null  // debug: adapter je shard diye payload pathay tar status
 }));
 
 
@@ -402,6 +403,14 @@ TOKENS.forEach((token, index) => {
             if (client.ws.status !== 0) {
               throw new Error('gateway READY na (wsStatus ' + client.ws.status + ')');
             }
+            // Guild object prottek attempt-e cache theke fresh nao. Age ekbar
+            // channels.fetch diye cache kora guild-e shardId na thakle
+            // guild.shard undefined hoto, adapter sendPayload shobshomoy false
+            // dito (reason 1 / adapter unavailable) — kintu client.ws.status 0
+            // (READY) dekhato. ID1/ID5 evabei loop-e atke chilo, ID3/ID4-r
+            // guild-e shardId chilo bole dhuke gechilo.
+            const cachedGuild = guildCache && client.guilds.cache.get(guildCache.id);
+            if (cachedGuild) guildCache = cachedGuild;
             if (!guildCache) {
               // fetch hang hole joining atke thakto — 15s timeout
               const channel = await Promise.race([
@@ -409,7 +418,7 @@ TOKENS.forEach((token, index) => {
                 delay(15000).then(() => { throw new Error('channel fetch timeout'); })
               ]);
               if (!channel || !channel.guild) throw new Error('VC channel/guild pawa jay nai');
-              guildCache = channel.guild;
+              guildCache = client.guilds.cache.get(channel.guild.id) || channel.guild;
             }
             let conn = voiceConnection;
             if (conn && conn.state.status !== VoiceConnectionStatus.Destroyed) {
@@ -437,8 +446,14 @@ TOKENS.forEach((token, index) => {
                   client.voice.adapters.set(guildCache.id, methods);
                   return {
                     sendPayload: (data) => {
-                      const shard = guildCache.shard;
-                      states[index].wsStatus = shard ? shard.status : null;
+                      // Shard dynamically resolve: guild.shard na thakle
+                      // (shardId chara cache kora guild) client-er ekmatro
+                      // shard-i asol gateway shard. Stale guild object-er
+                      // upor nirbhor kore adapter unavailable hobe na.
+                      const freshGuild = client.guilds.cache.get(guildCache.id);
+                      const shard = (freshGuild && freshGuild.shard) || guildCache.shard ||
+                        (client.ws.shards && client.ws.shards.first());
+                      states[index].shardStatus = shard ? shard.status : null;
                       if (!shard || shard.status !== 0) return false;
                       shard.send(data);
                       return true;
@@ -502,7 +517,9 @@ TOKENS.forEach((token, index) => {
             states[index].connStatus = voiceConnection ? voiceConnection.state.status : null;
           states[index].wsStatus = client.ws.status;
             vcFailCount++;
-            const waitMs = vcFailCount >= 5 ? 45000 : 15000;
+            // Beshi fail hole lomba backoff: prottek attempt-e notun
+            // Networking/DAVE native instance hoy, ghono retry RSS fulay
+            const waitMs = vcFailCount >= 10 ? 120000 : vcFailCount >= 5 ? 45000 : 15000;
             scheduleRetry(waitMs + index * 2000 + Math.floor(Math.random() * 5000));
           }
         })();
