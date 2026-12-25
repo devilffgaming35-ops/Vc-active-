@@ -4,8 +4,54 @@ const { Client, RichPresence, Options } = require('discord.js-selfbot-v13');
 const { joinVoiceChannel, entersState, VoiceConnectionStatus } = require('@discordjs/voice');
 const SILENCE_FRAME = Buffer.from([0xf8, 0xff, 0xfe]); // Opus silence packet
 const express = require('express');
+const zlib = require('zlib');
+const crypto = require('crypto');
 const app = express();
 app.use(express.json());
+app.disable('x-powered-by');
+// Render proxy-r pichone asol client IP (rate limit-er jonno)
+app.set('trust proxy', 1);
+
+// --- Bandwidth fix (Render free 5GB outbound) ---
+// Dec 2026-e Render free 5GB outbound sesh hoye service suspend hoyechilo:
+// mot 5.19GB-er moddhe HTTP response matro 3MB, baki 5.18GB service-initiated
+// (Discord-er dike), protidin ~200-250MB, shondhay peak. Tai ekhane HTTP
+// response gzip + ETag + kom refresh + rate limit, ar ready handler-e
+// non-target guild-er event subscription bondho — dutoi outbound komanor
+// cheshta. Account undeafened-i thake (Voice XP), VC/presence ek-i thaklo.
+const acceptsGzip = (req) => /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+const sendBody = (req, res, body, contentType) => {
+  res.set('Content-Type', contentType);
+  res.set('Vary', 'Accept-Encoding');
+  if (acceptsGzip(req)) {
+    res.set('Content-Encoding', 'gzip');
+    return res.send(zlib.gzipSync(body));
+  }
+  return res.send(body);
+};
+// Ek IP theke flood hole bandwidth kheye felto (public URL). Normal use
+// (dashboard 30s refresh, monitoring 15min, uptime ping) er onek niche thake.
+const RATE_LIMIT = 600;          // 10 minute-e sorbochcho request
+const RATE_WINDOW_MS = 10 * 60 * 1000;
+const rateHits = new Map();
+app.use((req, res, next) => {
+  const now = Date.now();
+  const ip = req.ip || 'unknown';
+  let hits = rateHits.get(ip);
+  if (!hits || now - hits.start > RATE_WINDOW_MS) {
+    hits = { start: now, count: 0 };
+    rateHits.set(ip, hits);
+  }
+  hits.count++;
+  if (rateHits.size > 1000) { // purano entry muche memory bound rakha
+    for (const [k, v] of rateHits) if (now - v.start > RATE_WINDOW_MS) rateHits.delete(k);
+  }
+  if (hits.count > RATE_LIMIT) {
+    res.set('Retry-After', '600');
+    return res.status(429).type('text/plain').send('Too many requests');
+  }
+  next();
+});
 
 // Render সার্ভার সচল রাখার জন্য এক্সপ্রেস পোর্ট
 const port = process.env.PORT || 8080;
@@ -53,13 +99,14 @@ const states = TOKENS.map((_, i) => ({
 
 
 app.get('/', (req, res) => {
-  res.send(`${TOKENS.length}টি অ্যাকাউন্ট ২৪ ঘণ্টা আনমিউট অবস্থায় ভিসি-তে সক্রিয় আছে!`);
+  sendBody(req, res, `${TOKENS.length}টি অ্যাকাউন্ট ২৪ ঘণ্টা আনমিউট অবস্থায় ভিসি-তে সক্রিয় আছে!`, 'text/html; charset=utf-8');
 });
 
 // ড্যাশবোর্ডের ডেটা (JSON) — শুধু অবস্থা, কোনো টোকেন নয়
 app.get('/status', (req, res) => {
   const inVc = states.filter(s => s.status === 'in-vc').length;
-  res.json({
+  res.set('Cache-Control', 'no-store');
+  sendBody(req, res, JSON.stringify({
     service: 'Vc-active--3',
     vcId: VC_ID,
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
@@ -71,7 +118,7 @@ app.get('/status', (req, res) => {
     totalAccounts: TOKENS.length,
     inVc: inVc,
     accounts: states
-  });
+  }), 'application/json; charset=utf-8');
 });
 
 // সুন্দর ড্যাশবোর্ড পেজ — একই সার্ভিসেই চলে, আলাদা খরচ নেই
@@ -142,7 +189,7 @@ const dashboardHTML = `<!DOCTYPE html>
   <div class="grid" id="grid"><div class="empty">লোড হচ্ছে…</div></div>
   <footer>
     <div id="updated">—</div>
-    <div>Auto-refresh প্রতি ৫ সেকেন্ডে • এই পেজে কোনো টোকেন দেখানো হয় না</div>
+    <div>Auto-refresh প্রতি ৩০ সেকেন্ডে • এই পেজে কোনো টোকেন দেখানো হয় না</div>
   </footer>
 </div>
 <script>
@@ -175,15 +222,30 @@ function render(data) {
   grid.innerHTML = html;
   document.getElementById('updated').textContent = 'সর্বশেষ আপডেট: ' + new Date().toLocaleTimeString('bn-BD');
 }
-function load() { fetch('/status', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(render).catch(function () { document.getElementById('grid').innerHTML = '<div class="empty">ডেটা আনা যাচ্ছে না — সার্ভার কি চালু আছে?</div>'; }); }
+function load() { if (document.hidden) return; fetch('/status', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(render).catch(function () { document.getElementById('grid').innerHTML = '<div class="empty">ডেটা আনা যাচ্ছে না — সার্ভার কি চালু আছে?</div>'; }); }
 load();
-setInterval(load, 5000);
+// Bandwidth bachate 5s-er bodle 30s refresh, ar tab lukano thakle fetch-i hobe na
+setInterval(load, 30000);
+document.addEventListener('visibilitychange', function () { if (!document.hidden) load(); });
 </script>
 </body>
 </html>`;
 
+// Dashboard HTML static — ekbar gzip kore rakhi, ETag thakle browser
+// porer bar 304 pabe (body pathatei hobe na, bandwidth pray zero).
+const dashboardGzip = zlib.gzipSync(dashboardHTML);
+const dashboardETag = '"' + crypto.createHash('sha1').update(dashboardHTML).digest('hex') + '"';
 app.get('/dashboard', (req, res) => {
-  res.send(dashboardHTML);
+  res.set('ETag', dashboardETag);
+  res.set('Cache-Control', 'no-cache');
+  res.set('Vary', 'Accept-Encoding');
+  if (req.headers['if-none-match'] === dashboardETag) return res.status(304).end();
+  res.set('Content-Type', 'text/html; charset=utf-8');
+  if (acceptsGzip(req)) {
+    res.set('Content-Encoding', 'gzip');
+    return res.send(dashboardGzip);
+  }
+  return res.send(dashboardHTML);
 });
 
 app.listen(port, () => console.log(`Server running on port ${port}`));
@@ -721,6 +783,31 @@ TOKENS.forEach((token, index) => {
         states[index].loginAt = new Date().toISOString();
         states[index].error = null;
         applyRichPresence(client, index);
+        // Bandwidth fix: library prottek guild-e typing/threads/activities/
+        // member_updates subscribe kore rakhe — bot-er egula lage na, kintu
+        // shondhay guild active hole event traffic-e bandwidth khay
+        // (Render-e Dec-e protidin ~200-250MB, peak shondhay). Target guild
+        // bade baki shob guild-er subscription bondho kore dilam.
+        try {
+          const targetGuildId = (client.channels.cache.get(VC_ID) || {}).guildId;
+          const guildIds = [...client.guilds.cache.keys()].filter(id => id !== targetGuildId);
+          for (let i = 0; i < guildIds.length; i += 50) {
+            const subscriptions = {};
+            for (const id of guildIds.slice(i, i + 50)) {
+              subscriptions[id] = {
+                typing: false,
+                threads: false,
+                activities: false,
+                member_updates: false,
+                thread_member_lists: [],
+                members: [],
+                channels: {}
+              };
+            }
+            client.ws.broadcast({ op: 37, d: { subscriptions } });
+          }
+          if (guildIds.length) console.log(`[ID ${index + 1}] ${guildIds.length} guild-er event subscription bondho (bandwidth)`);
+        } catch (e) {}
         await delay(10000 + index * 5000);
         await connectToVC();
       });
